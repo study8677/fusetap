@@ -1,0 +1,518 @@
+"""Anomaly detectors: prompt-cache avalanches and agent loops.
+
+Both detectors are pure in-memory state machines (no I/O). The breaker feeds
+them one request at a time and turns their ``AlertEvent``s into trips.
+
+Helpers exported for the proxy / watcher / hooks:
+
+* ``compute_request_fingerprint(model, messages_or_input, tool_calls=None, tail=2)``
+* ``normalize_tool_calls(raw) -> list[str]`` — ``"<tool_name>:<args_hash>"`` signatures
+* ``tool_call_signature(tool_calls) -> str``
+* ``compute_error_signature(status_code=None, error=None) -> str``
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import time
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
+
+from .models import (
+    ALERT_CACHE_AVALANCHE,
+    ALERT_LOOP_DETECTED,
+    SEVERITY_WARNING,
+    AlertEvent,
+    FuseConfig,
+    UsageRecord,
+)
+from .pricing import normalize_model_name
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .pricing import PricingEngine
+
+PER_MILLION = 1_000_000.0
+
+#: Keys that differ between otherwise-identical requests and must not affect
+#: fingerprints (ids, cache breakpoints, thinking signatures, timestamps...).
+VOLATILE_KEYS = frozenset(
+    {
+        "id",
+        "tool_use_id",
+        "tool_call_id",
+        "call_id",
+        "item_id",
+        "cache_control",
+        "signature",
+        "encrypted_content",
+        "timestamp",
+        "created",
+        "created_at",
+        "response_id",
+        "previous_response_id",
+        "metadata",
+    }
+)
+
+
+# --------------------------------------------------------------------------- #
+# Hashing helpers
+# --------------------------------------------------------------------------- #
+
+
+def stable_json(obj: Any) -> str:
+    """Deterministic compact JSON (sorted keys, non-JSON values stringified)."""
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def short_hash(text: str, length: int = 16) -> str:
+    """Hex sha256 prefix of ``text``."""
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:length]
+
+
+#: Keys holding user/tool payloads that are kept verbatim (never scrubbed), so
+#: e.g. ``get_issue({"id": 1})`` and ``get_issue({"id": 2})`` stay distinct.
+_PAYLOAD_KEYS = frozenset({"input", "arguments", "args", "tool_input", "parameters"})
+
+
+def _scrub(obj: Any) -> Any:
+    """Recursively drop ``VOLATILE_KEYS`` from dicts (tool payloads kept verbatim)."""
+    if isinstance(obj, Mapping):
+        return {
+            str(k): (v if k in _PAYLOAD_KEYS else _scrub(v))
+            for k, v in obj.items()
+            if k not in VOLATILE_KEYS
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_scrub(v) for v in obj]
+    return obj
+
+
+def _extract_conversation(messages_or_input: Any) -> Any:
+    """Accept a message list, a Responses ``input`` (str/list) or a whole request body."""
+    if isinstance(messages_or_input, Mapping):
+        for key in ("messages", "input", "contents", "prompt"):
+            if key in messages_or_input:
+                return messages_or_input[key]
+    return messages_or_input
+
+
+def _maybe_json(value: Any) -> Any:
+    if isinstance(value, str):
+        s = value.strip()
+        if s[:1] in ("{", "["):
+            try:
+                return json.loads(s)
+            except ValueError:
+                return value
+    return value
+
+
+def _one_tool_signature(item: Any) -> str | None:
+    if item is None:
+        return None
+    if isinstance(item, str):
+        return item.strip() or None
+    if not isinstance(item, Mapping):
+        return f"tool:{short_hash(stable_json(item), 12)}"
+    if isinstance(item.get("functionCall"), Mapping):  # Gemini part
+        item = item["functionCall"]
+    fn = item.get("function") if isinstance(item.get("function"), Mapping) else {}
+    name = item.get("name") or item.get("tool_name") or fn.get("name") or "tool"
+    args: Any = None
+    for key in ("input", "arguments", "args", "tool_input", "parameters"):
+        if key in item:
+            args = item[key]
+            break
+    if args is None and "arguments" in fn:
+        args = fn["arguments"]
+    args = _maybe_json(args)
+    return f"{name}:{short_hash(stable_json(args), 12)}"
+
+
+def normalize_tool_calls(raw: Any) -> list[str]:
+    """Normalize tool calls into stable ``"<name>:<args_hash12>"`` signatures.
+
+    Accepts ``None``, a single item or a list of: already-normalized strings,
+    Anthropic ``tool_use`` blocks (``name``/``input``), OpenAI Chat
+    ``tool_calls`` (``function.name``/``function.arguments`` JSON string),
+    Responses ``function_call`` items (``name``/``arguments``), Gemini
+    ``functionCall`` parts (``name``/``args``) and Claude Code hook payloads
+    (``tool_name``/``tool_input``). Order is preserved.
+    """
+    if raw is None:
+        return []
+    items: Iterable[Any] = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[str] = []
+    for item in items:
+        sig = _one_tool_signature(item)
+        if sig:
+            out.append(sig)
+    return out
+
+
+def tool_call_signature(tool_calls: Any) -> str:
+    """Single string signature for a turn's tool calls ("" when none)."""
+    return "|".join(normalize_tool_calls(tool_calls))
+
+
+def compute_request_fingerprint(
+    model: str | None,
+    messages_or_input: Any,
+    tool_calls: Any = None,
+    tail: int | None = 2,
+) -> str:
+    """Stable 16-hex fingerprint of a request, for loop / retry-storm detection.
+
+    Only the last ``tail`` messages are hashed by default (agent loops resend
+    an ever-growing history, but the *tail* — last assistant action + its
+    result — repeats verbatim). Pass ``tail=None`` to hash the whole input.
+    Volatile keys (ids, ``cache_control``, signatures, ...) are ignored and
+    the model name is normalized. Returns ``""`` when there is nothing to hash.
+    """
+    conv = _extract_conversation(messages_or_input)
+    if isinstance(conv, (list, tuple)) and tail is not None and tail > 0:
+        conv = list(conv)[-tail:]
+    tools = normalize_tool_calls(tool_calls)
+    if conv in (None, "", [], {}) and not tools:
+        return ""
+    payload = {"model": normalize_model_name(model), "input": _scrub(conv), "tool_calls": tools}
+    return short_hash(stable_json(payload), 16)
+
+
+_VOLATILE_TEXT_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"  # uuid
+    r"|\b[0-9a-f]{16,}\b"  # long hex ids
+    r"|\b(?:req|msg|call|toolu|chatcmpl|resp)_[A-Za-z0-9]+"  # api ids
+    r"|\d+(?:\.\d+)?",  # numbers / durations / line numbers
+    re.IGNORECASE,
+)
+
+
+def compute_error_signature(status_code: int | None = None, error: Any = None) -> str:
+    """Stable signature for an error so repeated failures can be counted.
+
+    ``error`` may be an API error body (``{"error": {"type", "message"}}``),
+    an error dict, an exception or a string (e.g. a failing tool result).
+    Volatile substrings (ids, numbers) are masked before hashing. Returns
+    ``""`` for success (status < 400 and no error).
+    Format: ``"<status|na>:<error_type>:<hash10>"``.
+    """
+    if (status_code is None or status_code < 400) and not error:
+        return ""
+    etype = "error"
+    message = ""
+    if isinstance(error, Mapping):
+        inner = error.get("error") if isinstance(error.get("error"), Mapping) else error
+        etype = str(inner.get("type") or inner.get("code") or inner.get("status") or etype)
+        message = str(inner.get("message") or inner.get("detail") or stable_json(inner))
+    elif isinstance(error, BaseException):
+        etype = type(error).__name__
+        message = str(error)
+    elif error is not None:
+        message = str(error)
+    masked = _VOLATILE_TEXT_RE.sub("#", message.strip().lower())[:2000]
+    status = str(status_code) if status_code is not None else "na"
+    return f"{status}:{etype}:{short_hash(masked, 10)}"
+
+
+# --------------------------------------------------------------------------- #
+# Loop detector
+# --------------------------------------------------------------------------- #
+
+
+class LoopDetector:
+    """Counts consecutive identical values in three independent dimensions:
+
+    * ``fingerprint`` — request fingerprints
+    * ``tool_calls``  — tool-call signatures of a turn
+    * ``error``       — non-empty error signatures
+
+    An empty value resets that dimension's streak. A loop is reported when any
+    streak reaches ``threshold`` = ``max(2, max_loop)`` (``max_loop <= 0``
+    disables detection).
+    """
+
+    DIMENSIONS = ("fingerprint", "tool_calls", "error")
+    _LABELS = {
+        "fingerprint": "request",
+        "tool_calls": "tool call",
+        "error": "error",
+    }
+
+    def __init__(self, max_loop: int = 3) -> None:
+        self.max_loop = int(max_loop)
+        self._last: dict[str, str] = {d: "" for d in self.DIMENSIONS}
+        self._streak: dict[str, int] = {d: 0 for d in self.DIMENSIONS}
+
+    @property
+    def threshold(self) -> int:
+        """Effective consecutive-occurrence threshold (0 = disabled)."""
+        return 0 if self.max_loop <= 0 else max(2, self.max_loop)
+
+    @property
+    def streaks(self) -> dict[str, int]:
+        """Current streak per dimension (copy)."""
+        return dict(self._streak)
+
+    @staticmethod
+    def _values(
+        fingerprint: str | None, tool_calls: Any, error_signature: str | None
+    ) -> dict[str, str]:
+        return {
+            "fingerprint": fingerprint or "",
+            "tool_calls": tool_call_signature(tool_calls),
+            "error": error_signature or "",
+        }
+
+    def _next(self, values: Mapping[str, str]) -> dict[str, int]:
+        nxt: dict[str, int] = {}
+        for dim in self.DIMENSIONS:
+            v = values[dim]
+            if not v:
+                nxt[dim] = 0
+            elif v == self._last[dim]:
+                nxt[dim] = self._streak[dim] + 1
+            else:
+                nxt[dim] = 1
+        return nxt
+
+    def _alert(
+        self, values: Mapping[str, str], streaks: Mapping[str, int], timestamp: float | None
+    ) -> AlertEvent | None:
+        t = self.threshold
+        if t <= 0:
+            return None
+        hits = [(streaks[d], d) for d in self.DIMENSIONS if streaks[d] >= t]
+        if not hits:
+            return None
+        count, dim = max(hits)
+        label = self._LABELS[dim]
+        return AlertEvent(
+            kind=ALERT_LOOP_DETECTED,
+            severity=SEVERITY_WARNING,
+            message=f"Loop detected: identical {label} repeated {count}x in a row (threshold {t}).",
+            timestamp=time.time() if timestamp is None else timestamp,
+            details={
+                "dimension": dim,
+                "signature": values[dim],
+                "count": count,
+                "threshold": t,
+                "streaks": dict(streaks),
+            },
+        )
+
+    def peek(
+        self,
+        fingerprint: str | None = "",
+        tool_calls: Any = None,
+        error_signature: str | None = None,
+        timestamp: float | None = None,
+    ) -> AlertEvent | None:
+        """Would this upcoming request complete a loop? Does NOT update state."""
+        values = self._values(fingerprint, tool_calls, error_signature)
+        return self._alert(values, self._next(values), timestamp)
+
+    def observe(
+        self,
+        fingerprint: str | None = "",
+        tool_calls: Any = None,
+        error_signature: str | None = None,
+        timestamp: float | None = None,
+    ) -> AlertEvent | None:
+        """Record one completed request; returns a loop alert if a streak hit the threshold."""
+        values = self._values(fingerprint, tool_calls, error_signature)
+        streaks = self._next(values)
+        self._streak = streaks
+        self._last = dict(values)
+        return self._alert(values, streaks, timestamp)
+
+    def reset(self) -> None:
+        """Forget all history."""
+        self._last = {d: "" for d in self.DIMENSIONS}
+        self._streak = {d: 0 for d in self.DIMENSIONS}
+
+
+# --------------------------------------------------------------------------- #
+# Cache avalanche detector
+# --------------------------------------------------------------------------- #
+
+
+class CacheAvalancheDetector:
+    """Detects prompt-cache collapses, tracked independently per (normalized) model.
+
+    Requests whose ``total_prompt_tokens < min_tokens`` are ignored entirely
+    (side calls such as title generation must neither trigger nor reset).
+
+    (a) **Hit-rate cliff** (``details.subtype == "hit_rate_drop"``): the previous
+        substantial turn had hit ratio ``prev >= min_prev_ratio`` and the
+        current one has ``ratio <= prev * (1 - drop_ratio)`` (relative drop).
+    (b) **Rebuild streak** (``details.subtype == "rebuild_streak"``): a turn is
+        a *rebuild* when ``cache_creation_tokens >= rebuild_threshold`` (default
+        ``min_tokens``) AND ``cache_read_tokens < cache_creation_tokens``. An
+        alert fires on every turn once ``rebuild_streak`` consecutive rebuilds
+        occur (``rebuild_streak <= 0`` disables).
+
+    Alerts have ``kind == "cache_avalanche"``; when a ``PricingEngine`` is given
+    ``details.estimated_extra_cost_usd`` estimates the cost of the miss.
+    """
+
+    def __init__(
+        self,
+        drop_ratio: float = 0.5,
+        min_prev_ratio: float = 0.5,
+        min_tokens: int = 2000,
+        rebuild_streak: int = 2,
+        rebuild_threshold: int | None = None,
+    ) -> None:
+        self.drop_ratio = float(drop_ratio)
+        self.min_prev_ratio = float(min_prev_ratio)
+        self.min_tokens = int(min_tokens)
+        self.rebuild_streak = int(rebuild_streak)
+        self.rebuild_threshold = int(rebuild_threshold if rebuild_threshold is not None else min_tokens)
+        self._prev_ratio: dict[str, float] = {}
+        self._rebuilds: dict[str, int] = {}
+
+    @classmethod
+    def from_config(cls, config: FuseConfig) -> "CacheAvalancheDetector":
+        return cls(
+            drop_ratio=config.cache_avalanche_drop_ratio,
+            min_prev_ratio=config.cache_avalanche_min_prev_ratio,
+            min_tokens=config.cache_avalanche_min_tokens,
+            rebuild_streak=config.cache_rebuild_streak,
+        )
+
+    @staticmethod
+    def _key(model: str | None) -> str:
+        return normalize_model_name(model) or "_"
+
+    def previous_ratio(self, model: str | None = "") -> float | None:
+        """Last recorded hit ratio for ``model`` (None if no substantial turn yet)."""
+        return self._prev_ratio.get(self._key(model))
+
+    def rebuild_count(self, model: str | None = "") -> int:
+        """Current consecutive-rebuild streak for ``model``."""
+        return self._rebuilds.get(self._key(model), 0)
+
+    def observe(
+        self,
+        usage: UsageRecord,
+        model: str | None = "",
+        timestamp: float | None = None,
+        engine: "PricingEngine | None" = None,
+    ) -> list[AlertEvent]:
+        """Feed one completed request; returns 0-2 ``cache_avalanche`` alerts."""
+        total = usage.total_prompt_tokens
+        if total < max(1, self.min_tokens):
+            return []
+        ts = time.time() if timestamp is None else timestamp
+        key = self._key(model)
+        ratio = usage.cache_hit_ratio
+        alerts: list[AlertEvent] = []
+
+        pricing = engine.get_pricing(model) if engine is not None else None
+        mult = engine.effective_multiplier(model) if engine is not None else 1.0
+
+        # (a) hit-rate cliff
+        prev = self._prev_ratio.get(key)
+        if (
+            prev is not None
+            and prev >= self.min_prev_ratio
+            and prev > 0
+            and ratio <= prev * (1.0 - self.drop_ratio)
+        ):
+            expected_read = int(round(prev * total))
+            missed = max(0, expected_read - usage.cache_read_tokens)
+            details: dict[str, Any] = {
+                "subtype": "hit_rate_drop",
+                "model": model or "",
+                "previous_hit_ratio": round(prev, 4),
+                "current_hit_ratio": round(ratio, 4),
+                "prompt_tokens": total,
+                "cache_read_tokens": usage.cache_read_tokens,
+                "cache_creation_tokens": usage.cache_creation_tokens,
+                "missed_cache_tokens": missed,
+            }
+            if pricing is not None:
+                billed = usage.input_tokens + usage.cache_creation_tokens
+                eff = (
+                    (usage.input_tokens * pricing.input + usage.cache_creation_tokens * pricing.cache_write)
+                    / billed
+                    if billed > 0
+                    else pricing.input
+                )
+                details["estimated_extra_cost_usd"] = max(
+                    0.0, missed * (eff - pricing.cache_read) * mult / PER_MILLION
+                )
+            alerts.append(
+                AlertEvent(
+                    kind=ALERT_CACHE_AVALANCHE,
+                    severity=SEVERITY_WARNING,
+                    message=(
+                        f"Cache avalanche: hit rate fell from {prev:.0%} to {ratio:.0%} "
+                        f"on a {total:,}-token prompt (~{missed:,} tokens re-billed)."
+                    ),
+                    timestamp=ts,
+                    details=details,
+                )
+            )
+        self._prev_ratio[key] = ratio
+
+        # (b) consecutive large rebuilds
+        is_rebuild = (
+            usage.cache_creation_tokens >= max(1, self.rebuild_threshold)
+            and usage.cache_read_tokens < usage.cache_creation_tokens
+        )
+        streak = self._rebuilds.get(key, 0) + 1 if is_rebuild else 0
+        self._rebuilds[key] = streak
+        if is_rebuild and self.rebuild_streak > 0 and streak >= self.rebuild_streak:
+            details = {
+                "subtype": "rebuild_streak",
+                "model": model or "",
+                "streak": streak,
+                "threshold": self.rebuild_streak,
+                "cache_creation_tokens": usage.cache_creation_tokens,
+                "cache_read_tokens": usage.cache_read_tokens,
+                "prompt_tokens": total,
+            }
+            if pricing is not None:
+                details["estimated_extra_cost_usd"] = max(
+                    0.0,
+                    usage.cache_creation_tokens
+                    * (pricing.cache_write - pricing.cache_read)
+                    * mult
+                    / PER_MILLION,
+                )
+            alerts.append(
+                AlertEvent(
+                    kind=ALERT_CACHE_AVALANCHE,
+                    severity=SEVERITY_WARNING,
+                    message=(
+                        f"Cache avalanche: prompt cache rebuilt {streak} turns in a row "
+                        f"({usage.cache_creation_tokens:,} tokens written this turn)."
+                    ),
+                    timestamp=ts,
+                    details=details,
+                )
+            )
+        return alerts
+
+    def reset(self, clear_history: bool = False) -> None:
+        """Clear rebuild streaks (and hit-ratio history when ``clear_history``)."""
+        self._rebuilds.clear()
+        if clear_history:
+            self._prev_ratio.clear()
+
+
+__all__ = [
+    "VOLATILE_KEYS",
+    "stable_json",
+    "short_hash",
+    "normalize_tool_calls",
+    "tool_call_signature",
+    "compute_request_fingerprint",
+    "compute_error_signature",
+    "LoopDetector",
+    "CacheAvalancheDetector",
+]
