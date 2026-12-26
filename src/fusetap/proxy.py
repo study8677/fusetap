@@ -592,7 +592,12 @@ def _meter(event, raw, encoding, sse, complete):
             event.error_signature = acc.error_signature or event.error_signature
             final = acc.final_usage
         else:
-            payload = json.loads(data)
+            try:
+                payload = json.loads(data)
+            except ValueError:
+                if not (400 <= event.status_code < 500 and not data.lstrip().startswith((b"{", b"["))):
+                    raise
+                payload = {}
             for obj in payload if isinstance(payload, list) else [payload]:
                 if not isinstance(obj, dict):
                     continue
@@ -835,7 +840,8 @@ class FuseTapProxyServer:
                      (body.get("generationConfig") or {}).get("maxOutputTokens") or 512)
             if type(limit) is not int or not 0 < limit <= 10**9:
                 raise ValueError("invalid token limit")
-            estimate = br.estimate_next_cost(model) or br.engine.estimate_cost(model, len(data)//3+1, limit)
+            estimate = max(br.estimate_next_cost(model),
+                           br.engine.estimate_cost(model, len(data) // 3 + 1, limit))
             key = uuid.uuid4().hex
             self.protected += 1
             agent = short_hash(headers.get("x-fusetap-agent", ""))
@@ -881,15 +887,26 @@ class FuseTapProxyServer:
                     writer.write(conn.send(h.Data(data=chunk)))
                     await writer.drain()
                 complete = True
-        except (self.httpx.HTTPError, OSError, h.LocalProtocolError):
+        except (self.httpx.HTTPError, OSError, h.LocalProtocolError) as exc:
             if not started:
+                if event and isinstance(exc, (self.httpx.ConnectError, self.httpx.ConnectTimeout,
+                                               self.httpx.ProxyError, self.httpx.PoolTimeout)):
+                    event.metering_status = "NOT_APPLICABLE"
                 self._json(writer, conn, 502, {"error": {"type": "fusetap_upstream_error"}})
         finally:
             if event:
                 event.latency_ms = (time.monotonic() - start) * 1000
                 event.termination = "finished" if complete else "interrupted"
-                if not overflow:
+                if event.metering_status == "NOT_APPLICABLE":
+                    event.termination = "not_sent"
+                elif not overflow:
                     _meter(event, copy, encoding, sse, complete)
+                    # Only a complete rejection can release exposure without usage.
+                    if (complete and 400 <= event.status_code < 500
+                            and event.metering_status == "MISSING"
+                            and (event.termination == "finished" or not copy)):
+                        event.metering_status = "NOT_APPLICABLE"
+                        event.termination = "rejected"
                 cause = ""
                 if event.metering_status == "COMPLETE":
                     cause = self.monitor.observe(event, body)

@@ -408,7 +408,7 @@ class CircuitBreaker:
 
             kind = "usage_observed"
             if event.request_id:
-                kind = ("request_completed" if event.metering_status == "COMPLETE"
+                kind = ("request_completed" if event.metering_status in ("COMPLETE", "NOT_APPLICABLE")
                         else "request_interrupted")
             elif event.usage.is_empty and event.source in ("hook", "watch"):
                 event.metering_status = "NOT_APPLICABLE"

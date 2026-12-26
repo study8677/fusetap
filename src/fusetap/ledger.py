@@ -180,7 +180,9 @@ def summarize_events(
             stop_loss_events += ev.estimated_saved_usd
             continue
         if ev.metering_status == "NOT_APPLICABLE":
-            if "post" in ev.endpoint.lower():
+            if ev.status_code >= 400:
+                count("model_error")
+            elif "post" in ev.endpoint.lower():
                 count("tool_failed" if ev.error_signature else "tool_succeeded")
             else:
                 count("tool_started")

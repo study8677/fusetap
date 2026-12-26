@@ -155,10 +155,11 @@ def test_missing_usage(upstream, breaker, truncated, monkeypatch):
     monkeypatch.setattr(breaker, "estimate_next_cost", lambda model="": .25)
     upstream.custom_handler = missing
     with serve(upstream, breaker) as proxy:
-        try:
+        if truncated:
+            with pytest.raises(http.client.IncompleteRead):
+                post(proxy, GENERATE, dict(BODY, stream=True))
+        else:
             post(proxy, GENERATE, dict(BODY, stream=True))
-        except http.client.IncompleteRead:
-            assert truncated
     event = load_events("live")[-1]
     restored = CircuitBreaker.from_ledger("live", config=breaker.config)
     status = event.to_dict().get("metering_status")
