@@ -76,20 +76,28 @@ def short_hash(text: str, length: int = 16) -> str:
 _PAYLOAD_KEYS = frozenset({"input", "arguments", "args", "tool_input", "parameters"})
 
 
-def _scrub(obj: Any, result: bool = False) -> Any:
+_RESULT_NOISE = frozenset({"duration_ms", "duration_s", "elapsed_ms", "elapsed_s", "attempt"})
+_ATTEMPT = re.compile(r"\battempt\s*#?\d+\b", re.I)
+
+
+def _scrub(obj: Any, result: bool = False, assistant: bool = False) -> Any:
     """Recursively drop ``VOLATILE_KEYS`` from dicts (tool payloads kept verbatim)."""
     if isinstance(obj, Mapping):
+        assistant = assistant or obj.get("role") in ("assistant", "model")
         result = (result or obj.get("role") in ("tool", "function")
                   or obj.get("type") in ("tool_result", "function_call_output", "custom_tool_call_output"))
         return {
-            str(k): (v if k in _PAYLOAD_KEYS else _scrub(v, result or k == "functionResponse"))
+            str(k): (v if k in _PAYLOAD_KEYS else _scrub(v, result or k == "functionResponse", assistant))
             for k, v in obj.items()
-            if k not in VOLATILE_KEYS
+            if k not in VOLATILE_KEYS and not (result and k in _RESULT_NOISE)
         }
     if isinstance(obj, (list, tuple)):
-        return [_scrub(v, result) for v in obj]
-    if result and isinstance(obj, str):
-        return normalize_tool_text(obj)
+        return [_scrub(v, result, assistant) for v in obj]
+    if isinstance(obj, str):
+        if result:
+            return normalize_tool_text(obj)
+        if assistant:
+            return _ATTEMPT.sub("Attempt #", obj)
     return obj
 
 
@@ -198,6 +206,11 @@ _VOLATILE_TEXT_RE = re.compile(
 
 def normalize_tool_text(text: str) -> str:
     return _VOLATILE_TEXT_RE.sub("#", text)
+
+
+def normalize_tool_data(data: Mapping[str, Any]) -> str:
+    """Use the same volatile-field policy for structured results and request tails."""
+    return stable_json(_scrub(data, result=True))
 
 
 def compute_error_signature(status_code: int | None = None, error: Any = None) -> str:

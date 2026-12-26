@@ -24,6 +24,7 @@ from .detector import (
     compute_request_fingerprint,
     normalize_tool_calls,
     normalize_tool_text,
+    normalize_tool_data,
 )
 from .models import (
     Provider,
@@ -236,7 +237,7 @@ def _tool_outcome(body):
                 pass
         data = obj if isinstance(obj, Mapping) else {}
         if data:
-            text = stable_json(data)
+            text = normalize_tool_data(data)
         code = data.get("exit_code", data.get("exitCode"))
         failed = (flag is True or data.get("is_error") is True or data.get("error")
                   or data.get("ok") is False or (type(code) is int and code != 0)

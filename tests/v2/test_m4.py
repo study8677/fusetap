@@ -98,6 +98,9 @@ def test_proxy_period(upstream, protocol):
                       "success": "12 passed" if i % 2 else "working tree clean",
                       "progress": f"{13-i} failed" if i else "ok"}[protocol]
             path, body, response = turn(protocol, i, f"{result} in 0.{i+10}s")
+            if protocol == "patch":
+                # Require action/result evidence even with unrelated prose changes.
+                body["messages"][0]["content"][0]["text"] += f" on branch {i}"
             code = _http_json(proxy.url, "POST", path, body)[0]
             if code == 429:
                 break
@@ -106,7 +109,9 @@ def test_proxy_period(upstream, protocol):
         assert not br.tripped and upstream.hit_count == 12
     else:
         assert br.tripped and code == 429 and 3 <= upstream.hit_count < 12
-        if protocol != "patch":
+        if protocol == "patch":
+            assert upstream.hit_count == 4
+        else:
             assert any(e.error_signature for e in load_events("live") if not e.blocked)
 
 
