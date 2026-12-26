@@ -936,7 +936,7 @@ class FuseTapProxyServer:
                 elif not overflow:
                     _meter(event, copy, encoding, sse, complete)
                     # Only a complete rejection can release exposure without usage.
-                    if (complete and 400 <= event.status_code < 500
+                    if (complete and event.status_code in (400, 401, 403, 404, 405, 413, 415, 422, 429)
                             and event.metering_status == "MISSING"
                             and (event.termination == "finished" or not copy)):
                         event.metering_status = "NOT_APPLICABLE"
