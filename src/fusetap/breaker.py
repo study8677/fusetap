@@ -216,35 +216,44 @@ class CircuitBreaker:
             },
         )
 
+    def _restore(self, data):
+        self.state = projected_state(data)
+        self.state.warn_only = self.config.warn_only
+        projection = data.get("projection", {})
+        self._window = projection.get("window", [])
+        self._recent = projection.get("recent", [])
+        self._budget_warned = projection.get("warned", False)
+        self.loop_detector.reset()
+        self.cache_detector.reset(clear_history=True)
+        for detector, key in [(self.loop_detector, "loop"), (self.cache_detector, "cache")]:
+            for name, value in projection.get(key, {}).items():
+                if name.startswith("_") and name in vars(detector):
+                    setattr(detector, name, value)
+
     @contextmanager
     def transaction(self, persist=True):
-        """Refresh under flock before deciding. Nested actions reuse the same lock."""
+        """Refresh after BEGIN IMMEDIATE. Nested actions share the transaction."""
         with self._lock:
             if not persist or self._tx is not None:
                 yield self._tx
                 return
             store = SessionStore(get_fusetap_dir(self.base_dir), self.session_id)
-            with store._locked() as (log, data):
-                self._tx = data
-                self._writer = (store, log)
-                try:
+            try:
+                with store._locked() as (db, data):
+                    self._tx = data
+                    self._writer = (store, db)
                     if data["sequence"]:
-                        self.state = projected_state(data)
-                        self.state.warn_only = self.config.warn_only
-                        projection = data.get("projection", {})
-                        self._window = projection.get("window", [])
-                        self._recent = projection.get("recent", [])
-                        self._budget_warned = projection.get("warned", False)
-                        for detector, key in [(self.loop_detector, "loop"), (self.cache_detector, "cache")]:
-                            for name, value in projection.get(key, {}).items():
-                                if name.startswith("_") and name in vars(detector):
-                                    setattr(detector, name, value)
+                        self._restore(data)
                     yield data
-                finally:
-                    self._tx = self._writer = None
+            except BaseException:
+                if self._tx is not None:
+                    self._restore(store.read())
+                raise
+            finally:
+                self._tx = self._writer = None
 
     def commit(self, kind, event=None, *, request_id="", amount=0, risk_floor=0, **details):
-        store, log = self._writer
+        store, db = self._writer
         def history(detector):
             return {k: v for k, v in vars(detector).items() if k.startswith("_")}
         projection = dict(fuse=self.state.to_dict(), window=self._window, recent=self._recent,
@@ -263,7 +272,7 @@ class CircuitBreaker:
         if event and event.tool_call_id and event.tool_phase and not event.blocked:
             phase_kind = "tool_started" if event.tool_phase == "start" else "tool_finished"
             op = f"{self.state.reset_count}:{phase_kind}:{event.tool_call_id}"
-        store._commit(log, self._tx, kind, op, amount, request_id,
+        store._commit(db, self._tx, kind, op, amount, request_id,
                       projection=projection, **details)
         self.state = projected_state(self._tx)
 
@@ -272,7 +281,7 @@ class CircuitBreaker:
             if any(request_id in data[k] for k in ("reserved", "unsettled", "settled")):
                 raise ValueError("duplicate request ID")
             amount = max(1, round(estimate * NANO))
-            decision = self.check_before_request(estimated_cost=amount / NANO, **checks)
+            decision = self.check_before_request(estimated_cost=max(1 / NANO, estimate), **checks)
             if decision.allowed:
                 self.commit("request_admitted", request_id=request_id, amount=amount)
             return decision
@@ -374,9 +383,14 @@ class CircuitBreaker:
                     if persist:
                         self.commit("fuse_tripped")
                 elif self.config.max_cost > 0:
-                    exposure = sum(round(v * NANO) for v in (
-                        self.total_cost, self.state.in_flight_usd,
-                        self.state.unsettled_risk_usd, max(0, estimated_cost)))
+                    # Keep committed totals in nanodollars throughout admission.
+                    if self._tx is not None and self._tx["sequence"]:
+                        exposure = (self._tx["confirmed"] + sum(self._tx["reserved"].values())
+                                    + sum(self._tx["unsettled"].values()))
+                    else:
+                        exposure = sum(round(v * NANO) for v in (
+                            self.total_cost, self.state.in_flight_usd, self.state.unsettled_risk_usd))
+                    exposure += round(max(0, estimated_cost) * NANO)
                     if exposure > round(self.config.max_cost * NANO):
                         return replace(self._decision([]), allowed=self.config.warn_only,
                                        reason=FuseReason.BUDGET_EXCEEDED,
@@ -393,7 +407,7 @@ class CircuitBreaker:
           ``event.cost.pricing_model`` is empty and usage is non-empty;
         * advances loop & cache detectors, emits budget warning, trips if needed;
         * appends produced alerts to ``event.alerts``;
-        * when ``persist``: appends the event to the JSONL ledger and saves state.
+        * when ``persist``: commits the event and state together.
 
         Events with ``blocked=True`` are only accounted as blocked (no detectors).
         """

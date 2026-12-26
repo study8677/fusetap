@@ -454,7 +454,7 @@ class AlertEvent:
 
 @dataclass
 class RequestEvent:
-    """One upstream request (or one blocked request) — one JSONL line in the ledger.
+    """One upstream or blocked request observed by the ledger.
 
     ``source`` is ``"proxy"`` | ``"watcher"`` | ``"hook"`` (free-form).
     ``tool_calls`` is a list of normalized tool-call signatures
@@ -599,7 +599,7 @@ class FuseConfig:
 
 @dataclass
 class FuseState:
-    """Persisted fuse state for one session (``<session_id>.fuse.json``).
+    """Persisted fuse state for one session.
 
     ``blocked_count``, ``estimated_stop_loss_usd`` and ``total_cost_usd`` are
     cumulative and survive resets. ``last_reset_at`` marks the point after

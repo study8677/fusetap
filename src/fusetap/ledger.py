@@ -1,16 +1,19 @@
 """Ledger views over the session journal."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import hashlib
+import sqlite3
 import uuid
-from .storage import SessionStore
+import warnings
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Iterable
 
+from .storage import SessionStore
 from .models import (
     ALERT_CACHE_AVALANCHE,
     FuseState,
@@ -18,8 +21,6 @@ from .models import (
     SessionSummary,
 )
 
-EVENTS_SUFFIX = ".jsonl"
-FUSE_SUFFIX = ".fuse.json"
 DEFAULT_SESSION_ID = "default"
 _MAX_ID_LEN = 128
 _UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -59,19 +60,23 @@ def get_sessions_dir(base_dir: str | Path | None = None, *, create: bool = False
 
 def events_path(session_id, base_dir=None):
     internal = hashlib.sha256(session_id.encode()).hexdigest()
-    return get_sessions_dir(base_dir) / internal / "events.jsonl"
+    db = get_sessions_dir(base_dir) / internal / "state.db"
+    legacy = db.with_name("events.jsonl")
+    return legacy if not db.is_file() and legacy.is_file() else db
 
 
 def fuse_state_path(session_id, base_dir=None):
-    return events_path(session_id, base_dir).with_name("state.json")
+    """The live projection shares the event database. Never unlink it to rebuild."""
+    path = events_path(session_id, base_dir)
+    return path if path.suffix == ".db" else path.with_name("state.json")
 
 
 def append_event(event: RequestEvent, base_dir=None):
     event.session_id = event.session_id or DEFAULT_SESSION_ID
     store = SessionStore(get_fusetap_dir(base_dir), event.session_id)
-    with store._locked() as (log, state):
+    with store._locked() as (db, state):
         kind = "request_blocked" if event.blocked else "usage_observed"
-        store._commit(log, state, kind, uuid.uuid4().hex, round(event.cost.total_cost * NANO),
+        store._commit(db, state, kind, uuid.uuid4().hex, round(event.cost.total_cost * NANO),
                       observation=event.to_dict())
     return events_path(event.session_id, base_dir)
 
@@ -87,18 +92,39 @@ def load_events(session_id, base_dir=None):
     return list(iter_events(session_id, base_dir))
 
 
-def list_sessions(base_dir=None):
-    latest = {}
-    for path in get_sessions_dir(base_dir).glob("*/events.jsonl"):
-        with path.open("rb") as log:
+def _session_id(directory):
+    db_path = directory / "state.db"
+    if db_path.is_file():
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0]:
+                row = db.execute("SELECT session_id FROM session WHERE sequence > 0").fetchone()
+                return row[0] if row else None
+    legacy = directory / "events.jsonl"
+    if legacy.is_file():
+        with legacy.open("rb") as log:
             for line in log:
                 try:
-                    sid = json.loads(line)["session_id"]
+                    return json.loads(line)["session_id"]
                 except (ValueError, TypeError, KeyError):
                     continue
-                if isinstance(sid, str) and path == events_path(sid, base_dir):
-                    latest[sid] = path.stat().st_mtime_ns
-                    break
+
+
+def list_sessions(base_dir=None):
+    latest = {}
+    for directory in get_sessions_dir(base_dir).absolute().glob("*/"):
+        try:
+            sid = _session_id(directory)
+            if isinstance(sid, str) and directory.name == hashlib.sha256(sid.encode()).hexdigest():
+                latest[sid] = events_path(sid, base_dir).stat().st_mtime_ns
+                # Active sessions may have committed frames awaiting checkpoint.
+                try:
+                    wal = (directory / "state.db-wal").stat()
+                except FileNotFoundError:
+                    continue
+                if wal.st_size:
+                    latest[sid] = max(latest[sid], wal.st_mtime_ns)
+        except (OSError, sqlite3.DatabaseError) as exc:
+            warnings.warn(f"cannot read session {directory}: {exc}")
     return sorted(latest, key=latest.get, reverse=True)
 
 
@@ -131,18 +157,12 @@ def load_fuse_state(session_id, base_dir=None):
 
 
 def save_fuse_state(state, base_dir=None):
-    """Legacy API. Keep the old filename as an alias to the only checkpoint."""
+    """Persist a fuse update in the session event stream."""
     store = SessionStore(get_fusetap_dir(base_dir), state.session_id)
-    with store._locked() as (log, data):
+    with store._locked() as (db, data):
         projection = dict(data.get("projection", {}), fuse=state.to_dict())
-        store._commit(log, data, "state", uuid.uuid4().hex, 0, projection=projection)
-    if sanitize_session_id(state.session_id) == state.session_id:
-        alias = store.path.parent / (state.session_id + FUSE_SUFFIX)
-        try:
-            alias.symlink_to(store.snapshot.absolute())
-        except FileExistsError:
-            pass
-    return store.snapshot
+        store._commit(db, data, "state", uuid.uuid4().hex, 0, projection=projection)
+    return store.db_path
 
 
 def reset_fuse_state(session_id, base_dir=None, now=None):

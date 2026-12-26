@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from fusetap.breaker import CircuitBreaker
-from fusetap.ledger import events_path, fuse_state_path, load_events, summarize_session
+from fusetap.ledger import events_path, load_events, summarize_session
 from fusetap.models import FuseConfig, RequestEvent, UsageRecord
 from fusetap.pricing import PricingEngine
 from fusetap.proxy import FuseTapProxyServer, ProxyConfig
@@ -29,7 +29,7 @@ def upstream():
         up.close()
 
 
-def test_admission_rebuild_and_reconcile():
+def test_admission_rebuild_and_reconcile(drop_projection):
     config = FuseConfig(max_cost=1)
     br = CircuitBreaker("甲/乙", config)
     assert not br.reserve("too-big", 1.01).allowed
@@ -38,7 +38,7 @@ def test_admission_rebuild_and_reconcile():
     assert br.reserve("second", .25).allowed
     br.record_event(RequestEvent(request_id="first", metering_status="MISSING"))
     br.reset()
-    fuse_state_path("甲/乙").unlink()
+    drop_projection("甲/乙")
     br = CircuitBreaker.from_ledger("甲/乙", config)
     assert br.state.in_flight_usd == .25
     assert br.state.unsettled_risk_usd == .75
@@ -73,7 +73,7 @@ def test_control_owner_and_config(upstream):
         assert _http_json(proxy.url, "POST", "/_fusetap/config", {"max_cost": 2}, headers)[0] == 200
         assert _http_json(proxy.url, "POST", "/v1/responses", payload)[0] == 200
     assert not path.exists()
-    assert token not in events_path("ctrl").read_text()
+    assert token.encode() not in events_path("ctrl").read_bytes()
 
 
 @pytest.mark.parametrize("encoding", ["identity", "gzip", "deflate", "other"])
@@ -204,6 +204,6 @@ def test_partial_usage_and_no_prefix_persistence(upstream):
                                     "system": "PRIVATE", "messages": []})
     assert load_events("partial")[0].metering_status == "PARTIAL"
     assert summarize_session("partial").fuse_state.unsettled_risk_usd >= .009
-    for path in (events_path("partial"), fuse_state_path("partial")):
+    for path in events_path("partial").parent.glob("state.db*"):
         assert b"PRIVATE" not in path.read_bytes()
     assert "METERING DEGRADED" in render_status(summarize_session("partial"))

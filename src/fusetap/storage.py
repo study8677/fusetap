@@ -1,16 +1,16 @@
-"""POSIX session store. All monetary values are integer nanodollars.
+"""One SQLite WAL per session. Money is in integer nanodollars.
 
-The caller supplies a stable operation ID across retries. A newline commits an
-event for replay. A successful return also guarantees fsync of log and snapshot.
-Only append under session.lock. The checkpoint is disposable.
+Events and their projection commit together. Legacy JSONL is input only.
 """
-import fcntl
 import hashlib
 import json
 import os
+import sqlite3
+import time
 import warnings
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def _digest(data):
@@ -29,9 +29,9 @@ def _unpack(raw):
 
 
 def _empty(session):
-    return dict(session_id=session, sequence=0, offset=0, confirmed=0,
-                reserved={}, unsettled={}, settled={}, tripped=False,
-                trips=0, resets=0, blocks=0, cursors={}, seen={})
+    return dict(session_id=session, sequence=0, confirmed=0,
+                reserved={}, unsettled={}, tripped=False,
+                trips=0, resets=0, blocks=0, cursors={})
 
 
 def _apply(state, event):
@@ -46,7 +46,6 @@ def _apply(state, event):
         state["reserved"].pop(key, None)
         state["unsettled"].pop(key, None)
         state["confirmed"] += amount
-        state["settled"][key] = amount
     elif kind == "usage_observed":
         state["confirmed"] += amount
     elif kind == "fuse_tripped":
@@ -78,129 +77,216 @@ def _apply(state, event):
         logical[key] = blocks
         state["logical_version"] = 2
     state["sequence"] = event["sequence"]
-    state["seen"][event["event_id"]] = event["sequence"]
+
+
+def _busy(exc):
+    return getattr(exc, "sqlite_errorcode", 0) & 255 == sqlite3.SQLITE_BUSY
+
+
+def _enable_wal(db, timeout):
+    # Concurrent first opens can race on the journal mode change. SQLite may
+    # bypass its busy handler for this lock upgrade, so retry just this PRAGMA.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                raise RuntimeError("SQLite WAL unavailable")
+            return
+        except sqlite3.OperationalError as exc:
+            if not _busy(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
+def _history(db, state):
+    """Materialize the legacy dictionaries only for public snapshot callers."""
+    seen = dict(db.execute("SELECT event_id, sequence FROM events"))
+    if len(seen) != state["sequence"]:
+        raise ValueError("journal sequence gap")
+    settled = dict(db.execute("SELECT settled, amount FROM events WHERE settled IS NOT NULL"))
+    return dict(state, seen=seen, settled=settled)
+
+
+class _Index:
+    """Membership checks inside a write transaction use the unique indexes."""
+    def __init__(self, db, query):
+        self.db = db
+        self.query = query
+
+    def __contains__(self, key):
+        return self.db.execute(self.query, (key,)).fetchone() is not None
 
 
 class SessionStore:
-    def __init__(self, home, session_id, *, fault=lambda point: None):
+    def __init__(self, home, session_id, *, fault=lambda point: None, timeout=10.0):
         self.session = session_id
         internal = hashlib.sha256(session_id.encode()).hexdigest()
         self.path = Path(home) / "sessions" / internal
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.snapshot = self.path / "state.json"
+        self.db_path = self.path / "state.db"
+        self.snapshot = self.path / "state.json"  # legacy checkpoint, never overwritten
+        self.timeout = timeout
         self.fault = fault
 
+    @contextmanager
+    def _transaction(self, write=False):
+        # connect(timeout=...) installs SQLite's busy_timeout in milliseconds.
+        try:
+            with closing(sqlite3.connect(self.db_path, timeout=self.timeout,
+                                         isolation_level=None)) as db, db:
+                _enable_wal(db, self.timeout)
+                db.execute("PRAGMA synchronous=FULL")
+                if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                    db.execute("BEGIN IMMEDIATE")
+                    if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                        self._initialize(db)
+                    db.commit()
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                    raise ValueError("unsupported session database version")
+                yield db
+        except sqlite3.OperationalError as exc:
+            if _busy(exc):
+                raise TimeoutError(f"session database busy: {self.db_path}") from exc
+            raise
+
+    def _initialize(self, db):
+        db.execute("""CREATE TABLE events (
+            sequence INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL,
+            settled TEXT UNIQUE, amount INTEGER NOT NULL, payload BLOB NOT NULL)""")
+        db.execute("""CREATE TABLE session (
+            id INTEGER PRIMARY KEY CHECK(id=1), session_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL, projection BLOB)""")
+        state = _empty(self.session)
+        legacy = self.path / "events.jsonl"
+        if legacy.exists():
+            seen = _Index(db, "SELECT 1 FROM events WHERE event_id=?")
+            with legacy.open("rb") as log:
+                for number, line in enumerate(log, 1):
+                    if not line.endswith(b"\n"):
+                        warnings.warn(f"truncated event at line {number}")
+                        break
+                    try:
+                        event = _unpack(line)
+                    except ValueError as exc:
+                        warnings.warn(f"corrupt event at line {number}: {exc}")
+                        continue
+                    if event["event_id"] in seen:
+                        continue
+                    self._insert(db, state, event)
+                    self.fault("during_migration")
+        if self.snapshot.exists():
+            try:
+                checkpoint = _unpack(self.snapshot.read_bytes())
+            except ValueError as exc:
+                warnings.warn(f"rebuilding legacy checkpoint: {exc}")
+            else:
+                if checkpoint["session_id"] != self.session or checkpoint["sequence"] > state["sequence"]:
+                    raise ValueError("journal lost previously checkpointed events")
+        db.execute("INSERT INTO session VALUES (1, ?, ?, ?)",
+                   (self.session, state["sequence"], _pack(state)))
+        db.execute("PRAGMA user_version=1")
+
+    def _insert(self, db, state, event):
+        if (event["schema_version"] != 1 or event["session_id"] != self.session
+                or event["sequence"] != state["sequence"] + 1):
+            raise ValueError("invalid session, schema or sequence")
+        key = event["request_id"] if event["kind"] == "request_completed" else None
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?)",
+                   (event["sequence"], event["event_id"], key, event["amount"], _pack(event)))
+        self.fault("after_insert")
+        _apply(state, event)
+
+    def _events(self, db):
+        rows = db.execute("SELECT sequence, event_id, settled, amount, payload FROM events ORDER BY sequence")
+        for expected, (seq, event_id, settled, amount, raw) in enumerate(rows, 1):
+            if seq != expected:
+                raise ValueError("journal sequence gap")
+            event = _unpack(raw)
+            key = event["request_id"] if event["kind"] == "request_completed" else None
+            if (event["session_id"] != self.session or event["sequence"] != seq
+                    or event["event_id"] != event_id or key != settled or event["amount"] != amount):
+                raise ValueError("event index mismatch")
+            yield event
+
+    def _state(self, db):
+        row = db.execute("SELECT session_id, sequence, projection FROM session").fetchone()
+        if not row or row[0] != self.session:
+            raise ValueError("missing or mismatched session")
+        if db.execute("SELECT coalesce(max(sequence), 0) FROM events").fetchone()[0] != row[1]:
+            raise ValueError("journal lost previously committed events")
+        if row[2] is not None:
+            try:
+                state = _unpack(row[2])
+                if state["sequence"] == row[1] and state["session_id"] == self.session:
+                    return state
+            except ValueError as exc:
+                warnings.warn(f"rebuilding projection: {exc}")
+        state = _empty(self.session)
+        for event in self._events(db):
+            _apply(state, event)
+        return state
+
+    @contextmanager
+    def _locked(self):
+        with self._transaction(write=True) as db:
+            self.fault("after_begin")
+            state = self._state(db)
+            sequence = state["sequence"]
+            state["seen"] = _Index(db, "SELECT 1 FROM events WHERE event_id=?")
+            state["settled"] = _Index(db, "SELECT 1 FROM events WHERE settled=?")
+            yield db, state
+            if state["sequence"] == sequence:
+                return
+            self.fault("before_projection")
+            snapshot = {k: v for k, v in state.items() if k not in ("seen", "settled")}
+            db.execute("UPDATE session SET sequence=?, projection=?", (state["sequence"], _pack(snapshot)))
+            self.fault("before_commit")
+            db.commit()
+            self.fault("after_commit")
+        self.fault("after_close")
+
+    def read(self):
+        with self._transaction() as db:
+            return _history(db, self._state(db))
+
     def view(self):
-        """Capture a consistent journal prefix without holding the lock during rendering."""
-        with self._locked() as (_, state):
-            end = state["offset"]
-        observations = []
-        with (self.path / "events.jsonl").open("rb") as log:
-            while log.tell() < end:
-                line = log.readline()
-                if not line:
-                    raise ValueError("journal truncated while reading")
-                try:
-                    entry = _unpack(line)
-                except ValueError:
-                    continue  # recovery already warned
+        """Read state and observations from the same WAL snapshot."""
+        with self._transaction() as db:
+            state = _history(db, self._state(db))
+            observations = []
+            for entry in self._events(db):
                 if "observation" in entry:
                     if entry.get("logical"):
                         entry["observation"]["logical_id"] = entry["logical"]
                     observations.append(entry["observation"])
-        return state, observations
+            return state, observations
 
-    @contextmanager
-    def _locked(self):
-        with (self.path / "session.lock").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with (self.path / "events.jsonl").open("a+b", buffering=0) as log:
-                yield log, self._recover(log)
+    def iter_events(self):
+        """Return ordered event dictionaries, independent of the DB connection."""
+        with self._transaction() as db:
+            self._state(db)
+            return iter(list(self._events(db)))
 
-    def _recover(self, log):
-        stat = os.fstat(log.fileno())
-        minimum_sequence = 0
+    def export_jsonl(self, dest):
+        """Atomically publish a checksummed, replayable JSONL snapshot."""
+        dest = Path(dest)
+        if dest.name in {"state.db", "state.db-shm", "state.db-wal", "state.db-journal"} or (
+                dest.parent.resolve() == self.path.resolve() and dest.exists()
+                and dest.name in {"state.json", "events.jsonl", "owner.lock", "runtime.json"}):
+            raise ValueError("cannot overwrite session data")
+        out = NamedTemporaryFile(dir=dest.parent, delete=False)
         try:
-            state = _unpack(self.snapshot.read_bytes())
-            minimum_sequence = state["sequence"]
-            if (state["session_id"] != self.session or state["offset"] > stat.st_size
-                    or (state["offset"] == stat.st_size and state["mtime"] != stat.st_mtime_ns)):
-                raise ValueError("checkpoint mismatch")
-            if state.get("logical") and not state.get("logical_version"):
-                state = _empty(self.session)  # one-time replay of M2 block baselines
-            elif state["offset"] == stat.st_size:
-                return state
-        except FileNotFoundError:
-            state = _empty(self.session)
-        except (ValueError, KeyError, TypeError) as exc:
-            warnings.warn(f"rebuilding state.json: {exc}")
-            state = _empty(self.session)
-
-        # Use a separate buffered reader for full rebuilds. The writer stays
-        # unbuffered so the fault hooks correspond to actual writes.
-        with (self.path / "events.jsonl").open("rb") as reader:
-            fragment = self._replay(reader, state)
-        if state["sequence"] < minimum_sequence:
-            raise ValueError("journal lost previously checkpointed events")
-        if fragment:
-            # Only seal uncommitted bytes after validating the journal prefix.
-            self._write(log, b"!\n")
-        os.fsync(log.fileno())
-        self._checkpoint(log, state)
-        return state
-
-    def _replay(self, reader, state):
-        reader.seek(state["offset"])
-        for line in reader:
-            if not line.endswith(b"\n"):
-                warnings.warn(f"truncated event at {state['offset']}")
-                return True
-            try:
-                event = _unpack(line)
-            except ValueError as exc:
-                warnings.warn(f"corrupt event at {state['offset']}: {exc}")
-            else:
-                if (event["session_id"] != self.session or event["schema_version"] != 1
-                        or event["sequence"] != state["sequence"] + 1
-                        or event["event_id"] in state["seen"]):
-                    raise ValueError("invalid session, schema or sequence")
-                _apply(state, event)
-            state["offset"] = reader.tell()
-        return False
-
-    @staticmethod
-    def _write(file, raw):
-        while raw:
-            written = file.write(raw)
-            if not written:
-                raise OSError("short write")
-            raw = raw[written:]
-
-    def _checkpoint(self, log, state):
-        stat = os.fstat(log.fileno())
-        state.update(offset=stat.st_size, mtime=stat.st_mtime_ns)
-        tmp = self.path / "state.tmp"
-        with tmp.open("wb", buffering=0) as file:
-            data = _pack(state)
-            mid = len(data) // 2
-            self._write(file, data[:mid])
-            self.fault("mid_snapshot")
-            self._write(file, data[mid:])
-            os.fsync(file.fileno())
-        self.fault("before_replace")
-        os.replace(tmp, self.snapshot)
-        self.fault("after_replace")
-        directory = os.open(self.path, os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
+            with out, self._transaction() as db:
+                self._state(db)
+                for event in self._events(db):
+                    out.write(_pack(event) + b"\n")
+            os.replace(out.name, dest)
         finally:
-            os.close(directory)
+            Path(out.name).unlink(missing_ok=True)
+        return dest
 
-    def read(self):
-        with self._locked() as (_, state):
-            return state
-
-    def _commit(self, log, state, kind, event_id, amount, request_id="", source="", cursor=0, **details):
+    def _commit(self, db, state, kind, event_id, amount, request_id="", source="", cursor=0, **details):
         if type(amount) is not int or amount < 0 or not isinstance(event_id, str) or not event_id:
             raise ValueError("expected stable event ID and nonnegative integer amount")
         if event_id in state["seen"]:
@@ -220,28 +306,18 @@ class SessionStore:
                      kind=kind, event_id=event_id, request_id=request_id, amount=amount,
                      metering_status=status.get(kind, "NOT_APPLICABLE"), source=source, cursor=cursor)
         event.update(details)
-        _apply(state, event)
-        data = _pack(event)
-        mid = len(data) // 2
-        self.fault("before_append")
-        self._write(log, data[:mid])
-        self.fault("mid_append")
-        self._write(log, data[mid:])
-        self.fault("before_newline")
-        self._write(log, b"\n")
-        self.fault("after_newline")
-        os.fsync(log.fileno())
-        self.fault("after_fsync")
-        self._checkpoint(log, state)
+        self.fault("before_insert")
+        self._insert(db, state, event)
+        self.fault("after_apply")
 
     def record(self, kind, event_id, amount=0, *, request_id=""):
-        with self._locked() as (log, state):
-            self._commit(log, state, kind, event_id, amount, request_id)
-            return state
+        with self._locked() as (db, state):
+            self._commit(db, state, kind, event_id, amount, request_id)
+            return _history(db, state)
 
     def ingest(self, path, parse):
         """parse(dict) returns a charge. Input file generations are append-only."""
-        with self._locked() as (log, state), Path(path).open("rb") as source:
+        with self._locked() as (db, state), Path(path).open("rb") as source:
             stat = os.fstat(source.fileno())
             key = f"{stat.st_dev}:{stat.st_ino}"
             source.seek(state["cursors"].get(key, 0))
@@ -254,6 +330,6 @@ class SessionStore:
                 except ValueError:
                     warnings.warn(f"corrupt transcript ending at {end}")
                     break
-                self._commit(log, state, "usage_observed", f"line:{key}:{end}",
+                self._commit(db, state, "usage_observed", f"line:{key}:{end}",
                              parse(row), source=key, cursor=end)
-            return state
+            return _history(db, state)

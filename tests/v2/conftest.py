@@ -1,7 +1,9 @@
 import os
-from pathlib import Path
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -20,3 +22,15 @@ def cli():
             env=env, input=stdin, capture_output=True, text=True, timeout=15,
         )
     return invoke
+
+
+@pytest.fixture
+def drop_projection():
+    """Discard only the derived checkpoint, retaining the committed event stream."""
+    from fusetap.ledger import fuse_state_path
+
+    def drop(session, home=None):
+        with closing(sqlite3.connect(fuse_state_path(session, home))) as db, db:
+            assert db.execute("UPDATE session SET projection=NULL").rowcount == 1
+
+    return drop

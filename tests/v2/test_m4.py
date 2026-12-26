@@ -6,7 +6,7 @@ import pytest
 
 from fusetap.breaker import CircuitBreaker
 from fusetap.detector import compute_error_signature
-from fusetap.ledger import fuse_state_path, load_events, summarize_session
+from fusetap.ledger import load_events, summarize_session
 from fusetap.models import FuseConfig
 from fusetap.proxy import _extract_request_error_signature
 from fusetap.watcher import watch_paths
@@ -36,7 +36,7 @@ def test_timestamp_retry(clock):
             for i in range(3)] == [True, True, False]
 
 
-def test_watch_split_tool_loop(tmp_path, golden):
+def test_watch_split_tool_loop(tmp_path, golden, drop_projection):
     path = tmp_path / "claude.jsonl"
     for i in range(3):
         for line in (golden / "claude.jsonl").read_text().splitlines():
@@ -52,7 +52,7 @@ def test_watch_split_tool_loop(tmp_path, golden):
             with path.open("a") as log:
                 log.write(json.dumps(row) + "\n")
             watch_paths(path, config=FuseConfig(max_loop=3), session_id="sample")
-            fuse_state_path("sample").unlink()
+            drop_projection("sample")
         summary = summarize_session("sample")
         assert summary.request_count == i + 1
         assert summary.fuse_state.tripped == (i == 2)
@@ -210,12 +210,12 @@ def test_watch_text_gap():
     assert detector.streaks["tool_calls"] == 1
 
 
-def test_history_tracks_input_growth_and_limits(breaker):
+def test_history_tracks_input_growth_and_limits(breaker, drop_projection):
     from fusetap.models import RequestEvent, UsageRecord
 
     model = "gpt-5"
     breaker.record_event(RequestEvent(model=model, usage=UsageRecord(output_tokens=10000, cache_read_tokens=10000)))
-    fuse_state_path("live").unlink()
+    drop_projection("live")
     assert breaker.reserve_estimated("small", model, 20000, 500).allowed
     expected = UsageRecord(input_tokens=10000, cache_read_tokens=10000, output_tokens=500)
     assert breaker.state.in_flight_usd == pytest.approx(breaker.engine.calculate(model, expected).total_cost)

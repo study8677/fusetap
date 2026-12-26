@@ -2,7 +2,8 @@ import json
 import multiprocessing as mp
 import os
 import signal
-from contextlib import nullcontext
+import sqlite3
+from contextlib import closing, nullcontext
 
 import pytest
 
@@ -29,7 +30,7 @@ def worker(home, barrier, index):
                 store.record("request_completed", f"end{retry}-{key}", 4, request_id=key)
 
 
-def test_mixed_writers_and_reset(tmp_path):
+def test_mixed_writers_and_reset(tmp_path, drop_projection):
     store = SessionStore(tmp_path, "shared")
     store.record("fuse_tripped", "trip")
     (tmp_path / "input").write_bytes(b'{"cost":3}\n' * 100)
@@ -44,11 +45,11 @@ def test_mixed_writers_and_reset(tmp_path):
     state = store.read()
     assert not state["tripped"] and state["trips"] == state["resets"] == 1
     assert state["confirmed"] == 700 and not state["reserved"]
-    rows = [json.loads(line) for line in (store.path / "events.jsonl").read_bytes().splitlines()]
+    rows = list(store.iter_events())
     assert [r["sequence"] for r in rows] == list(range(1, 303))
     assert len({r["event_id"] for r in rows}) == 302
     assert set(state["settled"]) == {f"{j}-{i}" for j in range(0, 20, 2) for i in range(10)}
-    store.snapshot.unlink()
+    drop_projection("shared", tmp_path)
     assert store.read() == state
 
 
@@ -65,10 +66,10 @@ def crash(home, target, proxy):
 
 @pytest.mark.parametrize("proxy", [False, True], ids=["hook", "proxy"])
 @pytest.mark.parametrize("point", [
-    "before_append", "mid_append", "before_newline", "after_newline",
-    "after_fsync", "mid_snapshot", "before_replace", "after_replace",
+    "after_begin", "before_insert", "after_insert", "after_apply",
+    "before_projection", "before_commit", "after_commit", "after_close",
 ])
-def test_sigkill(tmp_path, point, proxy):
+def test_sigkill(tmp_path, point, proxy, drop_projection):
     store = SessionStore(tmp_path, "s")
     store.record("usage_observed", "previous", 11)
     if proxy:
@@ -80,17 +81,14 @@ def test_sigkill(tmp_path, point, proxy):
     child.start()
     child.join(10)
     assert child.exitcode == -signal.SIGKILL
-    disk = json.loads(store.snapshot.read_bytes())
-    disk.pop("checksum")
-    if point == "after_replace":
-        assert disk["confirmed"] == 18
-    else:
-        assert disk == before
     fresh = SessionStore(tmp_path, "s")
-    partial = point in ("mid_append", "before_newline")
-    with pytest.warns(UserWarning, match="truncated") if partial else nullcontext():
-        recovered = fresh.read()
-    assert recovered["confirmed"] == (11 if partial or point == "before_append" else 18)
+    if point == "after_commit":
+        assert (store.path / "state.db-wal").stat().st_size > 0
+    recovered = fresh.read()
+    if point in ("after_commit", "after_close"):
+        assert recovered["confirmed"] == 18
+    else:
+        assert recovered == before
     if proxy and recovered["confirmed"] == 11:
         assert recovered["reserved"] == {"r": 12}
     for i in range(2):
@@ -101,32 +99,30 @@ def test_sigkill(tmp_path, point, proxy):
             state = fresh.ingest(path, charge)
             assert list(state["cursors"].values()) == [path.stat().st_size]
         assert state["confirmed"] == 18 and state["sequence"] == before["sequence"] + 1
-    fresh.snapshot.unlink()
-    with pytest.warns(UserWarning, match="corrupt") if partial else nullcontext():
-        assert fresh.read() == state
+    drop_projection("s", tmp_path)
+    assert fresh.read() == state
 
 
 @pytest.mark.parametrize("damage", ["delete", "truncate", "alter"])
-def test_rebuild(tmp_path, damage):
+def test_rebuild(tmp_path, damage, drop_projection):
     store = SessionStore(tmp_path, "s")
     store.record("usage_observed", "paid", 10)
     store.record("request_admitted", "start", 25, request_id="r")
     store.record("request_interrupted", "missing", request_id="r")
     store.record("fuse_tripped", "trip")
     store.record("request_blocked", "block")
-    store.snapshot.unlink()
+    drop_projection("s", tmp_path)
     assert store.read()["tripped"]
     store.record("fuse_reset", "reset")
-    if damage == "delete":
-        store.snapshot.unlink()
-    elif damage == "truncate":
-        store.snapshot.write_bytes(b'{"')
-    else:
-        data = json.loads(store.snapshot.read_bytes())
+    with closing(sqlite3.connect(store.db_path)) as db, db:
+        data = json.loads(db.execute("SELECT projection FROM session").fetchone()[0])
         data["confirmed"] = 0
-        store.snapshot.write_text(json.dumps(data))
+        raw = {"delete": None, "truncate": b'{"', "alter": json.dumps(data)}[damage]
+        db.execute("UPDATE session SET projection=?", (raw,))
     with pytest.warns(UserWarning, match="rebuilding") if damage != "delete" else nullcontext():
         state = store.read()
+        # Reads are side-effect free. The next successful write repairs the projection.
+        store.record("request_completed", "0", 16, request_id="r")
     assert state["confirmed"] == 10 and state["unsettled"] == {"r": 25}
     assert state["trips"] == state["resets"] == state["blocks"] == 1
     assert not state["tripped"]
@@ -148,11 +144,10 @@ def test_split_and_corrupt(tmp_path):
         assert list(state["cursors"].values()) == [len(complete)]
     with path.open("ab") as file:
         file.write(b'\n')
-    with (store.path / "events.jsonl").open("ab") as file:
         file.write(b'bad\n')
     with pytest.warns(UserWarning, match="corrupt"):
-        store.ingest(path, charge)
-    assert store.ingest(path, charge)["confirmed"] == 3
+        assert store.ingest(path, charge)["confirmed"] == 3
+    assert store.read()["confirmed"] == 3
 
 
 def test_session_isolation(tmp_path):
@@ -166,9 +161,9 @@ def test_session_isolation(tmp_path):
 def test_log_loss_fails_closed(tmp_path):
     store = SessionStore(tmp_path, "s")
     store.record("usage_observed", "paid", 10)
-    log = store.path / "events.jsonl"
-    log.write_bytes(log.read_bytes()[:30])
-    with pytest.warns(UserWarning) as alerts, pytest.raises(ValueError, match="lost"):
-        store.read()
-    assert any("truncated" in str(w.message) for w in alerts)
-    assert json.loads(store.snapshot.read_bytes())["confirmed"] == 10
+    with closing(sqlite3.connect(store.db_path)) as db, db:
+        db.execute("DELETE FROM events")
+    with pytest.raises(ValueError, match="lost"):
+        store.record("usage_observed", "another", 5)
+    with closing(sqlite3.connect(store.db_path)) as db:
+        assert json.loads(db.execute("SELECT projection FROM session").fetchone()[0])["confirmed"] == 10

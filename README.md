@@ -1,10 +1,10 @@
 # FuseTap
 
-**Ultra-lightweight, pure-local, zero-DB cost circuit breaker & prompt-cache receipt monitor for Coding Agents.**
+**Lightweight local cost circuit breaker & prompt-cache receipt monitor for Coding Agents.**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](#30-second-quickstart)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen.svg)](#cli-reference--architecture-overview)
-[![Storage](https://img.shields.io/badge/storage-local%20JSONL-orange.svg)](#local-storage-layout)
+[![Storage dependencies](https://img.shields.io/badge/storage%20dependencies-stdlib-brightgreen.svg)](#local-storage-layout)
+[![Storage](https://img.shields.io/badge/storage-SQLite%20WAL-orange.svg)](#local-storage-layout)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey.svg)](pyproject.toml)
 
 Coding agents (**Claude Code**, **Codex CLI**, **Antigravity / AGY**, and custom **Anthropic / OpenAI / Gemini** loops) can burn through $20+ in minutes when a bash test enters a retry spiral or a mid-session system-prompt mutation silently triggers a **Prompt Cache Avalanche** (re-billing 60k+ context tokens on every turn).
@@ -14,7 +14,7 @@ Coding agents (**Claude Code**, **Codex CLI**, **Antigravity / AGY**, and custom
 ### Highlights
 
 - **100% Python 3.11+ Standard Library** — Zero external runtime dependencies (`dependencies = []`), zero SQLite/Postgres setup, zero background daemons, zero cloud telemetry.
-- **Pure Local JSONL Ledgers** — Every turn is appended atomically to `~/.fusetap/sessions/<session_id>.jsonl` alongside `<session_id>.fuse.json`. Inspectable with `jq`, `grep`, or `cat`.
+- **Local SQLite ledgers** — Each session commits events, budget changes and transcript cursors together. [Export JSONL](#local-storage-layout) for inspection with `jq` or `grep`.
 - **Two Drop-In Modes**:
   - **Mode A (`fusetap proxy`)**: Transparent local HTTP reverse proxy with unbuffered real-time SSE (`text/event-stream`) forwarding and instant pre-flight HTTP `429` stop-loss interception.
   - **Mode B (`fusetap watch` / `fusetap hook`)**: Zero-proxy JSONL log scanner (`tail -f`) and stateless `stdin`/`stdout` hook engine for OAuth/subscription agents like Claude Code, Codex CLI, and Antigravity (AGY).
@@ -231,8 +231,8 @@ fusetap watch ~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcrip
 ### Real-Time Claude Code Hook Integration (`fusetap hook`)
 
 Wire `fusetap hook` into `~/.claude/settings.json` (or `.claude/settings.json` in your repository). On every tool invocation, FuseTap:
-1. Rehydrates session state from `~/.fusetap/sessions/<session_id>.fuse.json`.
-2. Incrementally ingests any newly appended token-usage lines from `transcript_path` (tracking byte offsets & inodes in `<session_id>.cursor.json` so turns are never double-counted across stateless subprocess calls).
+1. Reads the latest session state inside a SQLite write transaction.
+2. Ingests complete new lines from `transcript_path` and records the file identity and byte offset alongside usage.
 3. Evaluates all fuses (Budget, Burn-Rate, Loop, and optional `--trip-on-avalanche`) and emits an allow or block JSON decision on `stdout` (exit code `0`).
 
 **Ready-to-use `.claude/settings.json` snippet:**
@@ -433,7 +433,7 @@ Create `~/.fusetap/pricing.json` (or `$FUSETAP_HOME/pricing.json`) to add privat
                          ▼
                 ┌─────────────────┐
                 │    ledger.py    │────► receipt.py / cli.py (ASCII receipt & status)
-                │ (JSONL + state) │      models.py (dataclasses & usage extractors)
+                │   SQLite WAL    │      models.py (dataclasses & usage extractors)
                 └─────────────────┘
 ```
 
@@ -441,7 +441,7 @@ Create `~/.fusetap/pricing.json` (or `$FUSETAP_HOME/pricing.json`) to add privat
 - `src/fusetap/pricing.py` — Built-in 4-rate model pricing table, model identifier normalization, net `cache_savings` calculation, and file/env/relay multiplier overrides.
 - `src/fusetap/detector.py` — Pure in-memory `CacheAvalancheDetector` (hit-rate cliff & consecutive rebuild streak) and 3D `LoopDetector` (request fingerprint, tool-call signature, masked error signature).
 - `src/fusetap/breaker.py` — Thread-safe `CircuitBreaker` orchestrating Budget, Burn-Rate, Loop, and Cache Avalanche fuses, stop-loss estimation, ledger rehydration (`from_ledger`), and HTTP `429` payload construction.
-- `src/fusetap/ledger.py` — Lock-protected `O_APPEND` JSONL event persistence, atomic `os.replace` fuse-state snapshots, and `SessionSummary` aggregation.
+- `src/fusetap/storage.py` and `ledger.py` — SQLite event storage, JSONL migration and export, and `SessionSummary` aggregation.
 - `src/fusetap/proxy.py` — Stdlib `ThreadingHTTPServer` reverse proxy with incremental `_SSEAccumulator` streaming relay.
 - `src/fusetap/watcher.py` — Multi-format JSONL parser, `tail -f` watcher, and stateless Claude Code / Codex hook engine with incremental transcript cursor tracking.
 - `src/fusetap/receipt.py` — Fixed-width printable-ASCII receipt renderer, session tables, and deterministic demo generator.
@@ -453,10 +453,42 @@ Create `~/.fusetap/pricing.json` (or `$FUSETAP_HOME/pricing.json`) to add privat
 ~/.fusetap/                                  # or $FUSETAP_HOME / --home DIR
 ├── pricing.json                             # Optional custom model rates & relay multipliers
 └── sessions/
-    ├── <session_id>.jsonl                   # Append-only log: one RequestEvent JSON per line
-    ├── <session_id>.fuse.json               # Atomic FuseState snapshot (tripped, spend, resets)
-    └── <session_id>.cursor.json             # Byte-offset & inode cursor for `fusetap hook` transcripts
+    └── <sha256-of-session-id>/
+        ├── state.db                         # Events, projected state and transcript cursors
+        ├── state.db-wal, state.db-shm       # SQLite-managed files while in use
+        └── runtime.json                     # Private control endpoint while the proxy runs
 ```
+
+Use a local filesystem. Each writer takes `BEGIN IMMEDIATE` before evaluating
+admission. SQLite waits up to 10 seconds for a busy writer and uses
+`synchronous=FULL` to sync the WAL on commit. Readers see a consistent committed
+snapshot. Leave the database and its WAL together. After migration, both
+`events_path()` and `fuse_state_path()` point to the **same database**.
+Deleting either path deletes the ledger.
+
+Stop older writers before upgrading. On first access, FuseTap imports the
+session directory's checksummed `events.jsonl` once, preserving the original
+files. It warns about malformed rows and unfinished tails. A sequence gap or
+evidence of lost checkpointed events stops migration. Repair the source and
+retry. The legacy log no longer receives new events after migration.
+
+To inspect or export a session, replace `my-session` with its original ID.
+
+```python
+from fusetap.ledger import get_fusetap_dir
+from fusetap.storage import SessionStore
+
+store = SessionStore(get_fusetap_dir(), "my-session")
+store.export_jsonl("audit.jsonl")
+for event in store.iter_events():
+    print(event["sequence"], event["kind"], event["amount"])
+```
+
+The export contains one checksummed event per line in sequence order. Amounts
+are integer nanodollars. To import into a fresh home, place the export at
+`store.path / "events.jsonl"` under the same session ID before the first read
+or write. The higher-level `fusetap.ledger.iter_events()` continues to yield
+`RequestEvent` observations for receipts.
 
 ---
 

@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -25,7 +26,6 @@ from . import __version__
 from .breaker import CircuitBreaker
 from .ledger import (
     events_path,
-    fuse_state_path,
     get_latest_session_id,
     list_sessions,
     summarize_session,
@@ -123,9 +123,7 @@ def _resolve_target_session(
     base_dir: Path | None = getattr(args, "home", None)
     if explicit:
         sid = explicit
-        if require_existing and not (
-            events_path(sid, base_dir).is_file() or fuse_state_path(sid, base_dir).is_file()
-        ):
+        if require_existing and not events_path(sid, base_dir).is_file():
             return None, f"Session '{sid}' not found."
         return sid, None
 
@@ -324,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``fusetap`` :class:`argparse.ArgumentParser`."""
     parser = argparse.ArgumentParser(
         prog="fusetap",
-        description="FuseTap — local zero-DB circuit breaker & prompt-cache billing receipt for coding agents.",
+        description="FuseTap — local circuit breaker & prompt-cache billing receipt for coding agents.",
     )
     parser.add_argument(
         "--version",
@@ -557,7 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return int(handler(args))
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, sqlite3.DatabaseError) as exc:
         print(f"fusetap: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

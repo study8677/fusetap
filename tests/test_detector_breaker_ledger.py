@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from fusetap.breaker import CircuitBreaker
+from fusetap.storage import SessionStore
 from fusetap.detector import (
     CacheAvalancheDetector,
     LoopDetector,
@@ -438,12 +439,14 @@ class TestLedger:
             estimated_saved_usd=0.015,
         )
 
-        append_event(ev1, base_dir=tmp_path)
-        # Inject a corrupted line directly to verify iter_events skips malformed JSON gracefully
-        ep = events_path("alpha", base_dir=tmp_path)
+        append_event(ev1, base_dir=tmp_path / "old")
+        # Inject a malformed line into the legacy journal before migration.
+        ep = SessionStore(tmp_path, "alpha").path / "events.jsonl"
+        SessionStore(tmp_path / "old", "alpha").export_jsonl(ep)
         with open(ep, "a", encoding="utf-8") as fh:
             fh.write("{corrupted json line\n\n")
-        append_event(ev2, base_dir=tmp_path)
+        with pytest.warns(UserWarning, match="corrupt"):
+            append_event(ev2, base_dir=tmp_path)
         append_event(ev_blocked, base_dir=tmp_path)
 
         loaded = load_events("alpha", base_dir=tmp_path)
@@ -470,7 +473,6 @@ class TestLedger:
         )
         # Set explicit mtimes so ordering is 100% deterministic regardless of filesystem tick
         os.utime(events_path("alpha", base_dir=tmp_path), (1000, 1000))
-        os.utime(tmp_path / "sessions" / "alpha.fuse.json", (1000, 1000))
         os.utime(events_path("beta", base_dir=tmp_path), (2000, 2000))
 
         sessions = list_sessions(base_dir=tmp_path)

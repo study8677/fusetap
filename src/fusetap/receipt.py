@@ -489,7 +489,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
 
     if not is_tripped and inner:
         path = str(events_path(summary.session_id or "default", base_dir))
-        lines.append(_row("Zero-DB ledger:", w))
+        lines.append(_row("Local ledger", w))
         lines.extend(_row(path[i:i + inner], w) for i in range(0, len(path), inner))
     lines.append(_rule(w, "="))
 
@@ -599,7 +599,7 @@ def generate_demo_session(
     """Simulate a deterministic 10-turn Coding Agent session + 2 blocked retries.
 
     Exercises the real :class:`PricingEngine`, :class:`CircuitBreaker`,
-    ``CacheAvalancheDetector``, ``LoopDetector``, and JSONL ``ledger``:
+    ``CacheAvalancheDetector``, ``LoopDetector``, and SQLite ``ledger``:
 
     * Turns 1-5: Cold start + warmed-up prompt cache turns (88-92% cache hit)
       across Claude Sonnet 4.5 and GPT-5-codex-mini, saving real dollars.

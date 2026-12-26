@@ -3,9 +3,9 @@ import json
 import pytest
 
 from fusetap.breaker import CircuitBreaker
-from fusetap.ledger import fuse_state_path, load_events, summarize_session
+from fusetap.ledger import get_fusetap_dir, load_events, summarize_session
 from fusetap.models import RequestEvent
-from fusetap.storage import SessionStore
+from fusetap.storage import SessionStore, _pack, _unpack
 from fusetap.watcher import watch_paths
 
 
@@ -22,9 +22,11 @@ def test_missing_event():
 
 
 def test_lost_journal_unchanged(tmp_path):
+    old = SessionStore(tmp_path / "old", "session")
+    old.record("usage_observed", "e", 10)
     store = SessionStore(tmp_path, "session")
-    store.record("usage_observed", "e", 10)
-    path = store.path / "events.jsonl"
+    store.snapshot.write_bytes(_pack(old.read()))
+    path = old.export_jsonl(store.path / "events.jsonl")
     fragment = path.read_bytes()[:35]
     path.write_bytes(fragment)
     with pytest.warns(UserWarning), pytest.raises(ValueError, match="journal lost"):
@@ -32,7 +34,7 @@ def test_lost_journal_unchanged(tmp_path):
     assert path.read_bytes() == fragment
 
 
-def test_claude_increment(tmp_path, golden):
+def test_claude_increment(tmp_path, golden, drop_projection):
     path = tmp_path / "claude.jsonl"
     rows = [json.loads(line) for line in (golden / "claude.jsonl").read_text().splitlines()]
     for index, n in enumerate([5, 500, 10, 500]):
@@ -41,7 +43,7 @@ def test_claude_increment(tmp_path, golden):
         with path.open("a") as log:
             log.write(json.dumps(row) + "\n")
         watch_paths(path, session_id="sample")
-        fuse_state_path("sample").unlink()
+        drop_projection("sample")
     summary = summarize_session("sample")
     assert (summary.total_input_tokens, summary.total_output_tokens) == (10000, 500)
     assert sum(len(e.tool_calls) for e in load_events("sample")) == 1
@@ -70,15 +72,16 @@ def test_claude_increment_is_one_request(tmp_path, golden):
 
 
 def test_claude_legacy_checkpoint(tmp_path, golden):
-    from fusetap.storage import _pack, _unpack
-
     path = tmp_path / "claude.jsonl"
     row = json.loads((golden / "claude.jsonl").read_text().splitlines()[0])
     row["message"]["usage"]["output_tokens"] = 5
     path.write_text(json.dumps(row) + "\n")
-    watch_paths(path, session_id="sample")
-    snapshot = fuse_state_path("sample")
-    journal = snapshot.with_name("events.jsonl")
+    home = tmp_path / "old"
+    watch_paths(path, session_id="sample", base_dir=home)
+    old = SessionStore(home, "sample")
+    snapshot = SessionStore(get_fusetap_dir(), "sample").snapshot
+    snapshot.write_bytes(_pack(old.read()))
+    journal = old.export_jsonl(snapshot.with_name("events.jsonl"))
     entry = _unpack(journal.read_bytes())
     entry["blocks"] = {"charged": True, "tools": []}
     entry["observation"].pop("logical_id")
