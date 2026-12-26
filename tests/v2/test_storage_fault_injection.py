@@ -52,23 +52,31 @@ def test_mixed_writers_and_reset(tmp_path):
     assert store.read() == state
 
 
-def crash(home, target):
+def crash(home, target, proxy):
     def kill(point):
         if target == point:
             os.kill(os.getpid(), signal.SIGKILL)
-    SessionStore(home, "s", fault=kill).ingest(home / "input", charge)
+    store = SessionStore(home, "s", fault=kill)
+    if proxy:
+        store.record("request_completed", "settle", 7, request_id="r")
+    else:
+        store.ingest(home / "input", charge)
 
 
+@pytest.mark.parametrize("proxy", [False, True], ids=["hook", "proxy"])
 @pytest.mark.parametrize("point", [
     "before_append", "mid_append", "before_newline", "after_newline",
     "after_fsync", "mid_snapshot", "before_replace", "after_replace",
 ])
-def test_sigkill(tmp_path, point):
+def test_sigkill(tmp_path, point, proxy):
     store = SessionStore(tmp_path, "s")
-    before = store.record("usage_observed", "previous", 11)
+    store.record("usage_observed", "previous", 11)
+    if proxy:
+        store.record("request_admitted", "admit", 12, request_id="r")
+    before = store.read()
     path = tmp_path / "input"
     path.write_bytes(b'{"cost":7}\n')
-    child = mp.get_context("fork").Process(target=crash, args=(tmp_path, point))
+    child = mp.get_context("fork").Process(target=crash, args=(tmp_path, point, proxy))
     child.start()
     child.join(10)
     assert child.exitcode == -signal.SIGKILL
@@ -83,10 +91,16 @@ def test_sigkill(tmp_path, point):
     with pytest.warns(UserWarning, match="truncated") if partial else nullcontext():
         recovered = fresh.read()
     assert recovered["confirmed"] == (11 if partial or point == "before_append" else 18)
-    for _ in range(2):
-        state = fresh.ingest(path, charge)
-        assert state["confirmed"] == 18 and state["sequence"] == 2
-        assert list(state["cursors"].values()) == [path.stat().st_size]
+    if proxy and recovered["confirmed"] == 11:
+        assert recovered["reserved"] == {"r": 12}
+    for i in range(2):
+        if proxy:
+            state = fresh.record("request_completed", f"retry{i}", 7, request_id="r")
+            assert not state["reserved"]
+        else:
+            state = fresh.ingest(path, charge)
+            assert list(state["cursors"].values()) == [path.stat().st_size]
+        assert state["confirmed"] == 18 and state["sequence"] == before["sequence"] + 1
     fresh.snapshot.unlink()
     with pytest.warns(UserWarning, match="corrupt") if partial else nullcontext():
         assert fresh.read() == state
@@ -139,3 +153,22 @@ def test_split_and_corrupt(tmp_path):
     with pytest.warns(UserWarning, match="corrupt"):
         store.ingest(path, charge)
     assert store.ingest(path, charge)["confirmed"] == 3
+
+
+def test_session_isolation(tmp_path):
+    names = ["测试", "会话", "a/b", "a_b", "default"]
+    for i, name in enumerate(names):
+        SessionStore(tmp_path, name).record("usage_observed", "first", i)
+    for i, name in enumerate(names):
+        assert SessionStore(tmp_path, name).read()["confirmed"] == i
+
+
+def test_log_loss_fails_closed(tmp_path):
+    store = SessionStore(tmp_path, "s")
+    store.record("usage_observed", "paid", 10)
+    log = store.path / "events.jsonl"
+    log.write_bytes(log.read_bytes()[:30])
+    with pytest.warns(UserWarning) as alerts, pytest.raises(ValueError, match="lost"):
+        store.read()
+    assert any("truncated" in str(w.message) for w in alerts)
+    assert json.loads(store.snapshot.read_bytes())["confirmed"] == 10

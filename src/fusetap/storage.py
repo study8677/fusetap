@@ -83,8 +83,10 @@ class SessionStore:
 
     def _recover(self, log):
         stat = os.fstat(log.fileno())
+        minimum_sequence = 0
         try:
             state = _unpack(self.snapshot.read_bytes())
+            minimum_sequence = state["sequence"]
             if (state["session_id"] != self.session or state["offset"] > stat.st_size
                     or (state["offset"] == stat.st_size and state["mtime"] != stat.st_mtime_ns)):
                 raise ValueError("checkpoint mismatch")
@@ -96,8 +98,19 @@ class SessionStore:
             warnings.warn(f"rebuilding state.json: {exc}")
             state = _empty(self.session)
 
-        log.seek(state["offset"])
-        for line in log:
+        # Use a separate buffered reader for full rebuilds. The writer stays
+        # unbuffered so the fault hooks correspond to actual writes.
+        with (self.path / "events.jsonl").open("rb") as reader:
+            self._replay(reader, log, state)
+        if state["sequence"] < minimum_sequence:
+            raise ValueError("journal lost previously checkpointed events")
+        os.fsync(log.fileno())
+        self._checkpoint(log, state)
+        return state
+
+    def _replay(self, reader, log, state):
+        reader.seek(state["offset"])
+        for line in reader:
             if not line.endswith(b"\n"):
                 warnings.warn(f"truncated event at {state['offset']}")
                 # Never promote a possibly complete but uncommitted JSON object.
@@ -114,10 +127,7 @@ class SessionStore:
                         or event["event_id"] in state["seen"]):
                     raise ValueError("invalid session, schema or sequence")
                 _apply(state, event)
-            state["offset"] = log.tell()
-        os.fsync(log.fileno())
-        self._checkpoint(log, state)
-        return state
+            state["offset"] = reader.tell()
 
     @staticmethod
     def _write(file, raw):
