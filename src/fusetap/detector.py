@@ -244,6 +244,7 @@ class LoopDetector:
 
     def __init__(self, max_loop: int = 3) -> None:
         self.max_loop = int(max_loop)
+        self._pending_text = ""
         self._history = {d: [] for d in self.DIMENSIONS}
         self._period_length = {d: 0 for d in self.DIMENSIONS}
         self._last: dict[str, str] = {d: "" for d in self.DIMENSIONS}
@@ -344,9 +345,17 @@ class LoopDetector:
         error_signature: str | None = None,
         timestamp: float | None = None,
         phase: str = "",
+        logical_id: str = "",
     ) -> AlertEvent | None:
         """Record one completed request; returns a loop alert if a streak hit the threshold."""
         values = self._values(fingerprint, tool_calls, error_signature)
+        # A Claude text block is a gap only if the next turn starts
+        # without a tool block for this message. Persist across watch polls.
+        if self._pending_text and self._pending_text != logical_id:
+            self._history["tool_calls"] = []
+            self._streak["tool_calls"] = self._period_length["tool_calls"] = 0
+            self._last["tool_calls"] = ""
+        self._pending_text = logical_id if not values["tool_calls"] else ""
         # Completed successes and changed outcomes interrupt blind retries.
         # Keep the error stream independent so A/B failures still trip.
         changed = values["error"] != self._last["error"]
@@ -358,6 +367,8 @@ class LoopDetector:
         streaks = self._next(values)
         ignored = {"error"} if phase == "start" else (
             {"tool_calls", "fingerprint"} if phase == "finish" else set())
+        if self._pending_text:
+            ignored.add("tool_calls")
         alert = self._alert(values, streaks, timestamp)
         for dim, value in values.items():
             if dim not in ignored:
@@ -368,6 +379,7 @@ class LoopDetector:
         return alert
 
     def reset(self) -> None:
+        self._pending_text = ""
         self._history = {d: [] for d in self.DIMENSIONS}
         self._period_length = {d: 0 for d in self.DIMENSIONS}
         self._last = {d: "" for d in self.DIMENSIONS}

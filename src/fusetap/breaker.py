@@ -299,7 +299,7 @@ class CircuitBreaker:
         alerts: list[AlertEvent] = []
         loop_alert = self.loop_detector.observe(
             event.request_fingerprint, event.tool_calls, event.error_signature, ts,
-            phase=event.tool_phase
+            phase=event.tool_phase, logical_id=event.logical_id
         )
         if loop_alert is not None:
             alerts.append(loop_alert)
