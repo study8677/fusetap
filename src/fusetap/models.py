@@ -462,6 +462,11 @@ class RequestEvent:
     ``block_reason`` is a ``FuseReason`` value string when ``blocked``.
     """
 
+    request_id: str = ""
+    metering_status: str = "COMPLETE"
+    termination: str = ""
+    tool_call_id: str = ""
+    agent_key: str = ""
     timestamp: float = 0.0
     session_id: str = ""
     source: str = "proxy"
@@ -483,6 +488,11 @@ class RequestEvent:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "request_id": self.request_id,
+            "metering_status": self.metering_status,
+            "termination": self.termination,
+            "tool_call_id": self.tool_call_id,
+            "agent_key": self.agent_key,
             "timestamp": self.timestamp,
             "session_id": self.session_id,
             "source": self.source,
@@ -511,6 +521,11 @@ class RequestEvent:
     def from_dict(cls, data: Mapping[str, Any]) -> "RequestEvent":
         block_reason = data.get("block_reason")
         return cls(
+            request_id=data.get("request_id", ""),
+            metering_status=data.get("metering_status", "COMPLETE"),
+            termination=data.get("termination", ""),
+            tool_call_id=data.get("tool_call_id", ""),
+            agent_key=data.get("agent_key", ""),
             timestamp=_as_float(data.get("timestamp")),
             session_id=str(data.get("session_id", "")),
             source=str(data.get("source", "proxy")),
@@ -596,10 +611,18 @@ class FuseState:
     estimated_stop_loss_usd: float = 0.0
     reset_count: int = 0
     last_reset_at: float | None = None
+    in_flight_usd: float = 0.0
+    unsettled_risk_usd: float = 0.0
+    capability: str = "OBSERVING"
+    cache_cause: str = ""
     updated_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "in_flight_usd": self.in_flight_usd,
+            "unsettled_risk_usd": self.unsettled_risk_usd,
+            "capability": self.capability,
+            "cache_cause": self.cache_cause,
             "session_id": self.session_id,
             "tripped": self.tripped,
             "reason": self.reason.value if isinstance(self.reason, FuseReason) else self.reason,
@@ -620,6 +643,10 @@ class FuseState:
         last_reset_at = data.get("last_reset_at")
         updated_at = data.get("updated_at")
         return cls(
+            in_flight_usd=data.get("in_flight_usd", 0.0),
+            unsettled_risk_usd=data.get("unsettled_risk_usd", 0.0),
+            capability=data.get("capability", "OBSERVING"),
+            cache_cause=data.get("cache_cause", ""),
             session_id=str(data.get("session_id", "")),
             tripped=bool(data.get("tripped", False)),
             reason=_reason_or_none(data.get("reason")),

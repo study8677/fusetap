@@ -38,13 +38,10 @@ from pathlib import Path
 from typing import Any
 
 from .detector import CacheAvalancheDetector, LoopDetector, normalize_tool_calls
-from .ledger import (
-    append_event,
-    load_events,
-    load_fuse_state,
-    sanitize_session_id,
-    save_fuse_state,
-)
+from contextlib import contextmanager
+import uuid
+from .ledger import NANO, projected_state, get_fusetap_dir
+from .storage import SessionStore
 from .models import (
     ALERT_BUDGET_WARNING,
     ALERT_CACHE_AVALANCHE,
@@ -101,10 +98,13 @@ class CircuitBreaker:
         engine: PricingEngine | None = None,
         state: FuseState | None = None,
     ) -> None:
-        self.session_id: str = sanitize_session_id(session_id)
+        self.session_id: str = session_id or "default"
         self.config: FuseConfig = config or FuseConfig()
         self.base_dir: str | Path | None = base_dir
-        self._engine: PricingEngine | None = engine
+        if engine is None and base_dir is not None:
+            engine = PricingEngine(pricing_file=get_fusetap_dir(base_dir) / "pricing.json")
+        self._engine = engine
+        self._tx = None
         self.state: FuseState = state if state is not None else FuseState(session_id=self.session_id)
         self.state.session_id = self.session_id
         self.state.warn_only = self.config.warn_only
@@ -145,7 +145,8 @@ class CircuitBreaker:
             now = time.time() if now is None else now
             cutoff = now - self.config.rate_window_sec
             self._window = [(t, c) for (t, c) in self._window if t >= cutoff]
-            return sum(c for _, c in self._window), len(self._window)
+            costs = [c for t, c in self._window if t <= now]
+            return sum(costs), len(costs)
 
     def burn_rate_per_min(self, now: float | None = None) -> float:
         """Current USD/min burn rate over the sliding window."""
@@ -180,12 +181,6 @@ class CircuitBreaker:
                     FuseReason.BUDGET_EXCEEDED,
                     f"Session spend ${total:.4f} reached the ${cfg.max_cost:.2f} budget.",
                 )
-            if estimated_cost > 0 and total + estimated_cost > cfg.max_cost:
-                return (
-                    FuseReason.BUDGET_EXCEEDED,
-                    f"Next request (~${estimated_cost:.4f}) would push spend ${total:.4f} "
-                    f"past the ${cfg.max_cost:.2f} budget.",
-                )
         cap = self.rate_cap_usd
         if cap > 0:
             usd, n = self.window_cost(now)
@@ -218,8 +213,66 @@ class CircuitBreaker:
             },
         )
 
-    def _persist_state(self) -> None:
-        save_fuse_state(self.state, self.base_dir)
+    @contextmanager
+    def transaction(self, persist=True):
+        """Refresh under flock before deciding. Nested actions reuse the same lock."""
+        with self._lock:
+            if not persist or self._tx is not None:
+                yield self._tx
+                return
+            store = SessionStore(get_fusetap_dir(self.base_dir), self.session_id)
+            with store._locked() as (log, data):
+                self._tx = data
+                self._writer = (store, log)
+                try:
+                    if data["sequence"]:
+                        self.state = projected_state(data)
+                        self.state.warn_only = self.config.warn_only
+                        projection = data.get("projection", {})
+                        self._window = projection.get("window", [])
+                        self._recent = projection.get("recent", [])
+                        self._budget_warned = projection.get("warned", False)
+                        for detector, key in [(self.loop_detector, "loop"), (self.cache_detector, "cache")]:
+                            for name, value in projection.get(key, {}).items():
+                                if name.startswith("_") and name in vars(detector):
+                                    setattr(detector, name, value)
+                    yield data
+                finally:
+                    self._tx = self._writer = None
+
+    def commit(self, kind, event=None, *, request_id="", amount=0, **details):
+        store, log = self._writer
+        def history(detector):
+            return {k: v for k, v in vars(detector).items() if k.startswith("_")}
+        projection = dict(fuse=self.state.to_dict(), window=self._window, recent=self._recent,
+                          warned=self._budget_warned, loop=history(self.loop_detector),
+                          cache=history(self.cache_detector))
+        if event:
+            request_id = event.request_id
+            amount = round(event.cost.total_cost * NANO)
+            details.update(observation=event.to_dict(), metering_status=event.metering_status)
+        store._commit(log, self._tx, kind, uuid.uuid4().hex, amount, request_id,
+                      projection=projection, **details)
+        self.state = projected_state(self._tx)
+
+    def reserve(self, request_id, estimate, **checks):
+        with self.transaction() as data:
+            if any(request_id in data[k] for k in ("reserved", "unsettled", "settled")):
+                raise ValueError("duplicate request ID")
+            amount = max(1, round(estimate * NANO))
+            decision = self.check_before_request(estimated_cost=amount / NANO, **checks)
+            if decision.allowed:
+                self.commit("request_admitted", request_id=request_id, amount=amount)
+            return decision
+
+    def recover_owner(self):
+        """Called only after taking exclusive ownership of the session."""
+        with self.transaction() as data:
+            self.state.capability = "OBSERVING" if self.config.warn_only else "ENFORCING"
+            self.commit("owner")
+            for key in list(data["reserved"]):
+                self.record_event(RequestEvent(request_id=key, metering_status="MISSING",
+                                               status_code=0, termination="owner_lost"))
 
     def _remember_cost(self, model: str, cost: float, ts: float, in_window: bool = True) -> None:
         self._recent.append((normalize_model_name(model), cost))
@@ -281,7 +334,7 @@ class CircuitBreaker:
         blocked before it costs money. A new trip is persisted when ``persist``.
         Detectors are only advanced by ``record_event``.
         """
-        with self._lock:
+        with self.transaction(persist):
             now = time.time() if now is None else now
             alerts: list[AlertEvent] = []
             if not self.state.tripped:
@@ -294,11 +347,19 @@ class CircuitBreaker:
                 if hit is not None:
                     alerts.append(self._trip(hit[0], hit[1], now))
                     if persist:
-                        self._persist_state()
+                        self.commit("fuse_tripped")
+                elif self.config.max_cost > 0:
+                    exposure = sum(round(v * NANO) for v in (
+                        self.total_cost, self.state.in_flight_usd,
+                        self.state.unsettled_risk_usd, max(0, estimated_cost)))
+                    if exposure > round(self.config.max_cost * NANO):
+                        return replace(self._decision([]), allowed=self.config.warn_only,
+                                       reason=FuseReason.BUDGET_EXCEEDED,
+                                       message="Estimated exposure exceeds session budget.")
             return self._decision(alerts)
 
     def record_event(
-        self, event: RequestEvent, now: float | None = None, persist: bool = True
+        self, event: RequestEvent, now: float | None = None, persist: bool = True, **details
     ) -> BreakerDecision:
         """Account a completed upstream request and update all fuses.
 
@@ -311,7 +372,7 @@ class CircuitBreaker:
 
         Events with ``blocked=True`` are only accounted as blocked (no detectors).
         """
-        with self._lock:
+        with self.transaction(persist):
             ts = now if now is not None else (event.timestamp or time.time())
             if not event.timestamp:
                 event.timestamp = ts
@@ -320,20 +381,34 @@ class CircuitBreaker:
                 event.provider = infer_provider(event.model, event.endpoint)
             event.tool_calls = normalize_tool_calls(event.tool_calls)
 
+            if persist and event.request_id:
+                key = event.request_id
+                if key in self._tx["settled"] or (
+                        event.metering_status != "COMPLETE" and key in self._tx["unsettled"]):
+                    return self._decision([])
             if event.blocked:
                 self.state.blocked_count += 1
                 self.state.estimated_stop_loss_usd += max(0.0, event.estimated_saved_usd)
                 self.state.updated_at = ts
                 if persist:
-                    append_event(event, self.base_dir)
-                    self._persist_state()
+                    self.commit("request_blocked", event, **details)
                 return self._decision(list(event.alerts))
 
-            if not event.cost.pricing_model and not event.usage.is_empty:
+            kind = "usage_observed"
+            if event.request_id:
+                kind = ("request_completed" if event.metering_status == "COMPLETE"
+                        else "request_interrupted")
+            elif event.usage.is_empty and event.source in ("hook", "watch"):
+                event.metering_status = "NOT_APPLICABLE"
+                kind = "tool_finished" if "post" in event.endpoint.lower() else "tool_started"
+            if kind == "request_interrupted":
+                event.cost = CostBreakdown()
+            elif not event.cost.pricing_model and not event.usage.is_empty:
                 event.cost = self.engine.calculate(event.model, event.usage)
             cost = max(0.0, event.cost.total_cost)
             self.state.total_cost_usd += cost
-            self._remember_cost(event.model, cost, ts)
+            if cost > 0:
+                self._remember_cost(event.model, cost, ts)
 
             alerts = self._observe_detectors(event, ts)
             warn = self._budget_warning(ts)
@@ -355,8 +430,7 @@ class CircuitBreaker:
             event.alerts.extend(alerts)
             self.state.updated_at = ts
             if persist:
-                append_event(event, self.base_dir)
-                self._persist_state()
+                self.commit(kind, event, **details)
             return self._decision(alerts)
 
     def estimate_next_cost(self, model: str | None = "") -> float:
@@ -387,7 +461,7 @@ class CircuitBreaker:
         ``estimated_saved_usd`` = ``estimate_next_cost(model)``; it is added to
         ``state.estimated_stop_loss_usd`` and ``state.blocked_count`` is bumped.
         """
-        with self._lock:
+        with self.transaction(persist):
             ts = time.time() if now is None else now
             prov = provider if isinstance(provider, Provider) else Provider(provider)
             if prov is Provider.UNKNOWN:
@@ -412,14 +486,14 @@ class CircuitBreaker:
                 blocked=True,
                 block_reason=reason.value if isinstance(reason, FuseReason) else (reason or None),
                 estimated_saved_usd=saved,
-                alerts=[],
+                alerts=list(decision.alerts),
+                metering_status="NOT_APPLICABLE",
             )
             self.state.blocked_count += 1
             self.state.estimated_stop_loss_usd += saved
             self.state.updated_at = ts
             if persist:
-                append_event(event, self.base_dir)
-                self._persist_state()
+                self.commit("request_blocked", event)
             return event
 
     def reset(self, now: float | None = None, persist: bool = True) -> FuseState:
@@ -429,7 +503,7 @@ class CircuitBreaker:
         is bumped and ``last_reset_at`` set. Note: if spend is still over
         ``max_cost`` the next check trips again (raise the budget to continue).
         """
-        with self._lock:
+        with self.transaction(persist):
             ts = time.time() if now is None else now
             self.state.tripped = False
             self.state.reason = None
@@ -439,10 +513,13 @@ class CircuitBreaker:
             self.state.last_reset_at = ts
             self.state.updated_at = ts
             self.loop_detector.reset()
-            self.cache_detector.reset()
+            self.cache_detector.reset(clear_history=True)
+            self._recent.clear()
+            self._budget_warned = False
+            self.state.cache_cause = ""
             self._window.clear()
             if persist:
-                self._persist_state()
+                self.commit("fuse_reset")
             return self._snapshot()
 
     def build_429_response(self) -> dict[str, Any]:
@@ -496,37 +573,6 @@ class CircuitBreaker:
     # Rehydration
     # ------------------------------------------------------------------ #
 
-    def _replay(self, events: list[RequestEvent], had_state: bool) -> None:
-        reset_at = self.state.last_reset_at
-        total = 0.0
-        blocked = 0
-        stop_loss = 0.0
-        for ev in events:
-            if ev.blocked:
-                blocked += 1
-                stop_loss += ev.estimated_saved_usd
-                continue
-            cost = max(0.0, ev.cost.total_cost)
-            total += cost
-            after_reset = reset_at is None or ev.timestamp > reset_at
-            self._remember_cost(ev.model, cost, ev.timestamp, in_window=after_reset)
-            if after_reset:
-                self.loop_detector.observe(
-                    ev.request_fingerprint, ev.tool_calls, ev.error_signature, ev.timestamp
-                )
-                if not ev.usage.is_empty and ev.status_code < 400:
-                    self.cache_detector.observe(ev.usage, ev.model, ev.timestamp, None)
-        if events or not had_state:
-            self.state.total_cost_usd = total
-        self.state.blocked_count = max(self.state.blocked_count, blocked)
-        self.state.estimated_stop_loss_usd = max(self.state.estimated_stop_loss_usd, stop_loss)
-        cfg = self.config
-        self._budget_warned = (
-            cfg.max_cost > 0
-            and cfg.budget_warn_ratio > 0
-            and self.state.total_cost_usd >= cfg.max_cost * cfg.budget_warn_ratio
-        )
-
     @classmethod
     def from_ledger(
         cls,
@@ -535,17 +581,9 @@ class CircuitBreaker:
         base_dir: str | Path | None = None,
         engine: PricingEngine | None = None,
     ) -> "CircuitBreaker":
-        """Rebuild a breaker from ``<session>.jsonl`` + ``<session>.fuse.json``.
-
-        Total cost is re-summed from events; detector history and the burn-rate
-        window are replayed only from events after ``state.last_reset_at``.
-        The current ``config.warn_only`` wins over the stored flag.
-        """
-        sid = sanitize_session_id(session_id)
-        state = load_fuse_state(sid, base_dir)
-        breaker = cls(sid, config, base_dir, engine, state=state)
-        breaker._replay(load_events(sid, base_dir), had_state=state is not None)
-        return breaker
+        breaker = cls(session_id, config, base_dir, engine)
+        with breaker.transaction():
+            return breaker
 
 
 __all__ = ["CircuitBreaker", "STOP_LOSS_SAMPLE"]

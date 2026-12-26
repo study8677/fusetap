@@ -119,7 +119,7 @@ def _resolve_target_session(
     explicit = getattr(args, "session_opt", None) or getattr(args, "session_id", None)
     base_dir: Path | None = getattr(args, "home", None)
     if explicit:
-        sid = sanitize_session_id(explicit)
+        sid = explicit
         if require_existing and not (
             events_path(sid, base_dir).is_file() or fuse_state_path(sid, base_dir).is_file()
         ):
@@ -231,16 +231,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_reset(args: argparse.Namespace) -> int:
-    explicit = args.session_opt or args.session_id
-    if explicit:
-        sid = sanitize_session_id(explicit)
-    else:
-        latest = get_latest_session_id(args.home)
-        if not latest:
-            print("fusetap reset: No FuseTap sessions found to reset.", file=sys.stderr)
-            return 1
-        sid = latest
-
+    sid, err = _resolve_target_session(args)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
     state = reset_fuse_state(sid, base_dir=args.home)
     print(
         f"Fuse reset for session '{state.session_id}' "

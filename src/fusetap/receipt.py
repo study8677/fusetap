@@ -577,14 +577,13 @@ def generate_demo_session(
     * Attempts 11-12: 2 upstream requests intercepted pre-flight with HTTP 429,
       recording real **Estimated Stop-Loss Saved**.
     """
-    sid = sanitize_session_id(session_id)
+    sid = session_id
     if persist:
-        for stale in (events_path(sid, base_dir), fuse_state_path(sid, base_dir)):
-            try:
-                if stale.is_file():
-                    stale.unlink()
-            except OSError:
-                pass
+        # Claim a new directory exclusively. A collision always stays in memory.
+        try:
+            events_path(sid, base_dir).parent.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            persist = False
 
     engine = PricingEngine(load_env=False)
     config = FuseConfig(

@@ -1,4 +1,4 @@
-"""POSIX session store prototype. All monetary values are integer nanodollars.
+"""POSIX session store. All monetary values are integer nanodollars.
 
 The caller supplies a stable operation ID across retries. A newline commits an
 event for replay. A successful return also guarantees fsync of log and snapshot.
@@ -49,8 +49,6 @@ def _apply(state, event):
         state["settled"][key] = amount
     elif kind == "usage_observed":
         state["confirmed"] += amount
-        if event["source"]:
-            state["cursors"][event["source"]] = event["cursor"]
     elif kind == "fuse_tripped":
         state["tripped"] = True
         state["trips"] += 1
@@ -59,8 +57,18 @@ def _apply(state, event):
         state["resets"] += 1
     elif kind == "request_blocked":
         state["blocks"] += 1
-    else:
+    elif kind not in ("tool_started", "tool_finished", "cursor", "state", "owner"):
         raise ValueError("unknown event")
+    if event["source"]:
+        state["cursors"][event["source"]] = event["cursor"]
+    if "projection" in event:
+        state["projection"] = event["projection"]
+        tripped = event["projection"]["fuse"]["tripped"]
+        if tripped and not state["tripped"]:
+            state["trips"] += 1
+        state["tripped"] = tripped
+    if event.get("logical"):
+        state.setdefault("logical", {})[event["logical"]] = event["blocks"]
     state["sequence"] = event["sequence"]
     state["seen"][event["event_id"]] = event["sequence"]
 
@@ -73,6 +81,18 @@ class SessionStore:
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.snapshot = self.path / "state.json"
         self.fault = fault
+
+    def observations(self):
+        """Read only committed, checksum-verified product observations."""
+        with self._locked() as (log, state):
+            log.seek(0)
+            for line in log:
+                try:
+                    entry = _unpack(line)
+                except ValueError:
+                    continue  # recovery already warned
+                if "observation" in entry:
+                    yield entry["observation"]
 
     @contextmanager
     def _locked(self):
@@ -161,7 +181,7 @@ class SessionStore:
         with self._locked() as (_, state):
             return state
 
-    def _commit(self, log, state, kind, event_id, amount, request_id="", source="", cursor=0):
+    def _commit(self, log, state, kind, event_id, amount, request_id="", source="", cursor=0, **details):
         if type(amount) is not int or amount < 0 or not isinstance(event_id, str) or not event_id:
             raise ValueError("expected stable event ID and nonnegative integer amount")
         if event_id in state["seen"]:
@@ -180,6 +200,7 @@ class SessionStore:
         event = dict(schema_version=1, session_id=self.session, sequence=state["sequence"] + 1,
                      kind=kind, event_id=event_id, request_id=request_id, amount=amount,
                      metering_status=status.get(kind, "NOT_APPLICABLE"), source=source, cursor=cursor)
+        event.update(details)
         _apply(state, event)
         data = _pack(event)
         mid = len(data) // 2
