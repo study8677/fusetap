@@ -255,8 +255,9 @@ class CircuitBreaker:
                 amount = round(self.engine.calculate(event.model, event.usage).total_cost * NANO)
             details.update(observation=event.to_dict(), metering_status=event.metering_status)
         op = uuid.uuid4().hex
-        if event and event.tool_call_id and kind in ("tool_started", "tool_finished"):
-            op = f"{self.state.reset_count}:{kind}:{event.tool_call_id}"
+        if event and event.tool_call_id and event.tool_phase and not event.blocked:
+            phase_kind = "tool_started" if event.tool_phase == "start" else "tool_finished"
+            op = f"{self.state.reset_count}:{phase_kind}:{event.tool_call_id}"
         store._commit(log, self._tx, kind, op, amount, request_id,
                       projection=projection, **details)
         self.state = projected_state(self._tx)
@@ -292,8 +293,7 @@ class CircuitBreaker:
         alerts: list[AlertEvent] = []
         loop_alert = self.loop_detector.observe(
             event.request_fingerprint, event.tool_calls, event.error_signature, ts,
-            phase=("finish" if "post" in event.endpoint.lower() else "start")
-            if event.source == "hook" and event.usage.is_empty else ""
+            phase=event.tool_phase
         )
         if loop_alert is not None:
             alerts.append(loop_alert)
@@ -412,7 +412,10 @@ class CircuitBreaker:
                         else "request_interrupted")
             elif event.usage.is_empty and event.source in ("hook", "watch"):
                 event.metering_status = "NOT_APPLICABLE"
-                kind = "tool_finished" if "post" in event.endpoint.lower() else "tool_started"
+                if event.tool_phase == "finish":
+                    kind = "tool_finished"
+                elif event.tool_phase == "start" or event.tool_calls and event.status_code < 400:
+                    kind = "tool_started"
             if kind == "request_interrupted":
                 event.cost = CostBreakdown()
             elif not event.cost.pricing_model and not event.usage.is_empty:

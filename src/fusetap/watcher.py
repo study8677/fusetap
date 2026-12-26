@@ -1463,10 +1463,14 @@ def handle_hook_payload(
         return _handle_locked(data, breaker, now)
 
 
-def _handle_locked(data, breaker, now):
-    raw_event_name = str(
+def _hook_name(data):
+    return str(
         data.get("hook_event_name") or data.get("hookEventName") or data.get("event") or data.get("hook_event") or "PreToolUse"
     )
+
+
+def _handle_locked(data, breaker, now):
+    raw_event_name = _hook_name(data)
     event_key = raw_event_name.strip().lower()
     is_pre = event_key in _PRE_HOOK_EVENTS
     is_post_failure = event_key in _POST_FAILURE_HOOK_EVENTS
@@ -1553,6 +1557,7 @@ def _handle_locked(data, breaker, now):
                 timestamp=ts,
                 session_id=breaker.session_id,
                 tool_call_id=call_id,
+                tool_phase="start",
                 source="hook",
                 provider=provider,
                 model=model,
@@ -1605,6 +1610,7 @@ def _handle_locked(data, breaker, now):
             timestamp=ts,
             session_id=breaker.session_id,
             tool_call_id=call_id,
+            tool_phase="finish" if is_post or is_post_failure else "",
             source="hook",
             provider=provider,
             model=model,
@@ -1695,8 +1701,7 @@ def run_hook_stdin(
         base_dir=base_dir,
     )
     # Stop hooks must not ask the host to resume work by returning "block".
-    name = payload.get("hook_event_name") or payload.get("hookEventName") or ""
-    if str(name).lower() in _STOP_HOOK_EVENTS:
+    if _hook_name(payload).strip().lower() in _STOP_HOOK_EVENTS:
         result.pop("hookSpecificOutput", None)
         result.pop("decision", None)
     out_stream.write(json.dumps(result, ensure_ascii=False) + "\n")

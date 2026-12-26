@@ -182,7 +182,7 @@ def summarize_events(
         if ev.metering_status == "NOT_APPLICABLE":
             if ev.status_code >= 400:
                 count("model_error")
-            elif "post" in ev.endpoint.lower():
+            elif ev.tool_phase == "finish":
                 count("tool_failed" if ev.error_signature else "tool_succeeded")
             else:
                 count("tool_started")
