@@ -9,6 +9,7 @@ and screenshots.
 from __future__ import annotations
 
 import re
+import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -169,15 +170,46 @@ def _meter_lines(summary):
                      f"{counts.get('tool_succeeded', 0)} ok, {counts.get('tool_failed', 0)} failed")
     if counts.get("fallback_price"):
         lines.append(f"Estimated pricing: {counts['fallback_price']} requests")
-    if fs.cache_cause:
-        lines.append(fs.cache_cause)
-        lines.append({
-            "[CAUSE: system_prompt_mutated]": "Keep the system prompt stable.",
-            "[CAUSE: new_subagent_cold_start]": "Reuse a warm agent when possible.",
-            "[CAUSE: ttl_expired]": "Check gaps between calls and cache TTL.",
-            "[CAUSE: tools_mutated]": "Keep tool schemas and ordering stable.",
-        }.get(fs.cache_cause, "Check changes to the early context."))
+    if fs.cache_cause and not summary.prefix_diffs:
+        lines.extend([fs.cache_cause, _advice(fs.cache_cause)])
     return lines
+
+
+def _advice(tag):
+    return {
+        "[CAUSE: system_prompt_mutated]": "Keep the system prompt stable.",
+        "[CAUSE: new_subagent_cold_start]": "Check whether the agent changed.",
+        "[CAUSE: ttl_expired]": "Check gaps between calls and cache TTL.",
+        "[CAUSE: tools_mutated]": "Keep tool schemas and ordering stable.",
+    }.get(tag, "Append turns without rewriting history.")
+
+
+def _prefix_lines(summary):
+    yield f"Est. wasted tokens  {summary.wasted_tokens:,}"
+    yield f"Est. wasted USD     {_fmt_usd(summary.wasted_usd)}"
+    for diff in summary.prefix_diffs:
+        yield diff["tag"]
+        yield f"Turn #{diff['turn']}  {diff['elapsed_sec']}s gap  {diff['confidence']} confidence"
+        if block := diff.get("system_prompt"):
+            yield f"system_prompt block[{block['block_index']}]"
+            if "chunk_offset" in block:
+                yield f"64-char chunk at {block['chunk_offset']}"
+            yield f"{block['old_chars']} -> {block['new_chars']} chars"
+            yield f"{block['old_hash']} -> {block['new_hash']}"
+        if tools := diff.get("tools"):
+            for key in ("added", "removed", "changed"):
+                if tools.get(key):
+                    yield f"tools {key}: " + ", ".join(tools[key])
+            if "order_changed" in tools:
+                yield "tools reordered" if tools["order_changed"] else "tools configuration changed"
+            if tools.get("truncated"):
+                yield "tools list truncated"
+        if msg := diff.get("messages"):
+            yield f"messages[{msg['index']}] {msg['old_role']} -> {msg['new_role']}"
+            yield f"{msg['old_hash']} -> {msg['new_hash']}"
+        usd = "price unknown" if diff["price_fallback"] else _fmt_usd(diff["wasted_usd"])
+        yield f"Est. waste {diff['wasted_tokens']:,} tokens / {usd}"
+        yield _advice(diff["tag"])
 
 
 def _savings(amount):
@@ -406,6 +438,9 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
         avalanche_str = "0 detected"
     lines.append(_kv_row("Cache Avalanche Events", avalanche_str, w))
 
+    for line in _prefix_lines(summary):
+        lines.extend(_row(part, w) for part in textwrap.wrap(line, max(1, inner)))
+
     # 5. Circuit Breaker & Stop-Loss
     lines.append(_rule(w, "-"))
     lines.append(_row("CIRCUIT BREAKER & STOP-LOSS", w))
@@ -532,6 +567,7 @@ def render_status(summary: SessionSummary) -> str:
             f"Prompt Cache    : {summary.cache_hit_rate * 100:.1f}% hit  |  "
             f"{_savings(summary.cache_savings_usd)}  |  avalanches: {avalanche_note}"
         ),
+        *_prefix_lines(summary),
         f"Models          : {_ascii_clean(models)}",
     ]
     fs = summary.fuse_state

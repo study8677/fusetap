@@ -487,9 +487,11 @@ class RequestEvent:
     block_reason: str | None = None
     estimated_saved_usd: float = 0.0
     alerts: list[AlertEvent] = field(default_factory=list)
+    prefix_diff: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "prefix_diff": dict(self.prefix_diff),
             "request_id": self.request_id,
             "metering_status": self.metering_status,
             "termination": self.termination,
@@ -525,6 +527,7 @@ class RequestEvent:
     def from_dict(cls, data: Mapping[str, Any]) -> "RequestEvent":
         block_reason = data.get("block_reason")
         return cls(
+            prefix_diff=dict(data.get("prefix_diff", {})),
             request_id=data.get("request_id", ""),
             metering_status=data.get("metering_status", "COMPLETE"),
             termination=data.get("termination", ""),
@@ -747,11 +750,17 @@ class SessionSummary:
     alerts: list[AlertEvent] = field(default_factory=list)
     fuse_state: FuseState | None = None
     counts: dict[str, int] = field(default_factory=dict)
+    prefix_diffs: list[dict[str, Any]] = field(default_factory=list)
+    wasted_tokens: int = 0
+    wasted_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "counts": self.counts,
+            "prefix_diffs": [dict(diff) for diff in self.prefix_diffs],
+            "wasted_tokens": self.wasted_tokens,
+            "wasted_usd": self.wasted_usd,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "duration_sec": self.duration_sec,
@@ -780,6 +789,9 @@ class SessionSummary:
         return cls(
             session_id=str(data.get("session_id", "")),
             counts=dict(data.get("counts", {})),
+            prefix_diffs=[dict(diff) for diff in data.get("prefix_diffs", [])],
+            wasted_tokens=_as_int(data.get("wasted_tokens")),
+            wasted_usd=_as_float(data.get("wasted_usd")),
             started_at=_as_float(started) if started is not None else None,
             ended_at=_as_float(ended) if ended is not None else None,
             duration_sec=_as_float(data.get("duration_sec")),

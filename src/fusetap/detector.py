@@ -427,6 +427,11 @@ class LoopDetector:
 # --------------------------------------------------------------------------- #
 
 
+def missed_cache_tokens(previous_reads: int, usage: UsageRecord) -> int:
+    """Bound the estimated drop by both prior reads and current prompt size."""
+    return max(0, min(previous_reads, usage.total_prompt_tokens) - usage.cache_read_tokens)
+
+
 class CacheAvalancheDetector:
     """Detects prompt-cache collapses, tracked independently per (normalized) model.
 
@@ -515,8 +520,7 @@ class CacheAvalancheDetector:
             and previous_reads > usage.cache_read_tokens
             and ratio <= prev * (1.0 - self.drop_ratio)
         ):
-            expected_read = min(previous_reads, int(round(prev * total)))
-            missed = max(0, expected_read - usage.cache_read_tokens)
+            missed = missed_cache_tokens(previous_reads, usage)
             details: dict[str, Any] = {
                 "subtype": "hit_rate_drop",
                 "model": model or "",
@@ -527,17 +531,8 @@ class CacheAvalancheDetector:
                 "cache_creation_tokens": usage.cache_creation_tokens,
                 "missed_cache_tokens": missed,
             }
-            if pricing is not None:
-                billed = usage.input_tokens + usage.cache_creation_tokens
-                eff = (
-                    (usage.input_tokens * pricing.input + usage.cache_creation_tokens * pricing.cache_write)
-                    / billed
-                    if billed > 0
-                    else pricing.input
-                )
-                details["estimated_extra_cost_usd"] = max(
-                    0.0, missed * (eff - pricing.cache_read) * mult / PER_MILLION
-                )
+            if engine is not None:
+                details["estimated_extra_cost_usd"] = engine.cache_miss_cost(model, missed)
             alerts.append(
                 AlertEvent(
                     kind=ALERT_CACHE_AVALANCHE,

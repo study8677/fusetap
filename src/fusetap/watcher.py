@@ -31,6 +31,7 @@ from .detector import (
     compute_error_signature,
     compute_request_fingerprint,
     normalize_tool_calls,
+    short_hash,
 )
 from .ledger import (
     get_sessions_dir,
@@ -57,7 +58,8 @@ from .models import (
     extract_usage_from_google,
     extract_usage_from_openai,
 )
-from .pricing import PricingEngine, calculate_cost, infer_provider
+from .prefix import MAX_BASELINES, PrefixMonitor
+from .pricing import PricingEngine, calculate_cost, infer_provider, normalize_model_name
 
 _EXIT_CODE_RE = re.compile(r"(?i)\bexit\s+code:\s*([1-9]\d*)")
 _GLOB_CHARS = frozenset("*?[")
@@ -144,6 +146,20 @@ def _extract_session_id(data: Mapping[str, Any], default: str = "") -> str:
             if isinstance(val, str) and val.strip():
                 return val.strip()
     return default
+
+
+def _request_body(data):
+    """Only explicit request fields are evidence. Assistant output is not history."""
+    for key in ("request", "request_body", "body"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            return value["body"] if isinstance(value.get("body"), dict) else value
+    return data
+
+
+def _has_prefix(body):
+    return any(key in body for key in ("system", "instructions", "systemInstruction",
+               "system_instruction", "tools", "messages", "input", "contents", "prompt"))
 
 
 def _extract_model(data: Mapping[str, Any]) -> str:
@@ -457,7 +473,7 @@ def _parse_json_object(
     """Decode one already-parsed JSON dict across all supported agent log formats."""
     ts = _extract_timestamp(data)
     sid = _extract_session_id(data, default_session_id)
-    model = _extract_model(data)
+    model = _extract_model(data) or _extract_model(_request_body(data))
     eff_model = model or fallback_model
     rec_type = str(data.get("type") or "").strip()
 
@@ -924,6 +940,7 @@ class LogStreamParser:
         self._pending_timestamp: float = 0.0
         self._pending_provider: Provider = Provider.UNKNOWN
         self._prev_codex_total: UsageRecord | None = None
+        self._monitor = PrefixMonitor(engine)
 
     def reset(self) -> None:
         """Clear pending line correlation buffers (e.g. after file truncation)."""
@@ -932,8 +949,9 @@ class LogStreamParser:
         self._pending_timestamp = 0.0
         self._pending_provider = Provider.UNKNOWN
         self._prev_codex_total = None
+        self._monitor.history.clear()
 
-    def parse_line(self, line: str) -> RequestEvent | None:
+    def parse_line(self, line: str, *, monitor_prefix=True) -> RequestEvent | None:
         """Consume one JSONL line and return a correlated ``RequestEvent`` or ``None``."""
         if not isinstance(line, str):
             return None
@@ -1014,6 +1032,12 @@ class LogStreamParser:
 
         self._pending_timestamp = 0.0
         self._pending_provider = Provider.UNKNOWN
+        if not _is_fusetap_event_dict(data):
+            agent = data.get("agent_key") or data.get("agent_id") or data.get("agentId") or ""
+            ev.agent_key = f"{ev.provider.value}:{short_hash(str(agent))}:"
+            body = _request_body(data)
+            if monitor_prefix and ev.usage.total_prompt_tokens and _has_prefix(body):
+                self._monitor.observe(ev, body)
         return ev
 
     def flush(self) -> RequestEvent | None:
@@ -1063,6 +1087,8 @@ def _format_status_line(
     cache_pct = f"{event.usage.cache_hit_ratio:.0%}" if event.usage.total_prompt_tokens > 0 else "-"
 
     tags: list[str] = []
+    if event.prefix_diff:
+        tags.append("CAUSE: " + event.prefix_diff["cause"])
     for alert in decision.alerts:
         if alert.kind == ALERT_CACHE_AVALANCHE:
             tags.append("CACHE_AVALANCHE")
@@ -1207,6 +1233,23 @@ def _discover_jsonl_files(raw_paths: Iterable[Path | str]) -> list[Path]:
     return list(found.keys())
 
 
+def _restore_prefix(log, offset, event, monitor):
+    end = log.tell()
+    try:
+        log.seek(offset)
+        row = json.loads(log.readline())
+    except ValueError:
+        return
+    finally:
+        log.seek(end)
+    if isinstance(row, dict) and _extract_session_id(row, event.session_id) == event.session_id:
+        previous = _parse_json_object(row, default_session_id=event.session_id,
+                                      fallback_model=event.model, engine=monitor.engine).event
+        if previous:
+            previous.agent_key = event.agent_key
+            monitor.observe(previous, _request_body(row))
+
+
 def _ingest(path, breaker, source, baseline=False, filter_session=False):
     """Commit each complete line with its parser context and observation."""
     pairs = []
@@ -1221,6 +1264,11 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
             cursor = {}
         log.seek(cursor.get("offset", 0))
         contexts = cursor.get("contexts", {})
+        # Keep only seek positions in the cursor. A later poll (even another
+        # process) can rebuild a baseline from the original append-only log.
+        offsets = cursor.get("prefix_offsets", {})
+        monitor = PrefixMonitor(breaker.engine)
+        pending = offsets.copy()
         sid = cursor.get("sid", breaker.session_id)
         for line in log:
             if not line.endswith(b"\n"):
@@ -1241,11 +1289,14 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 elif name in ("provider", "_pending_provider"):
                     value = Provider(value)
                 setattr(parser, name, value)
-            ev = parser.parse_line(line.decode("utf8", "replace"))
+            ev = parser.parse_line(line.decode("utf8", "replace"), monitor_prefix=False)
             contexts[sid] = {k: v.to_dict() if isinstance(v, UsageRecord) else v
-                             for k, v in vars(parser).items() if k not in ("engine", "source")}
-            details = dict(source=key, cursor=dict(offset=log.tell(), sid=sid, contexts=contexts))
+                             for k, v in vars(parser).items() if k not in ("engine", "source", "_monitor")}
+            end = log.tell()
+            details = dict(source=key, cursor=dict(offset=end, sid=sid, contexts=contexts,
+                                                   prefix_offsets=offsets))
             msg = row.get("message")
+            continuation = False
             if ev and isinstance(msg, dict) and msg.get("id") and row.get("requestId"):
                 identity = json.dumps([sid, msg["id"], row["requestId"]])
                 logical = hashlib.sha256(identity.encode()).hexdigest()
@@ -1254,6 +1305,7 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 previous = old.get("tools", [])
                 # Legacy checkpoints only know whether the block was charged.
                 prior = ev.usage if old.get("charged") else UsageRecord.from_dict(old.get("usage"))
+                continuation = bool(prior.total_prompt_tokens)
                 cumulative = prior.merge_max(ev.usage)
                 ev.usage, ev.cost = _usage_diff(cumulative, prior), CostBreakdown()
                 ev.tool_calls = [t for t in ev.tool_calls if t not in previous]
@@ -1263,6 +1315,17 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 })
                 if not ev.tool_calls and ev.usage.is_empty:
                     ev = None
+            body = _request_body(row)
+            if (ev and ev.status_code < 400 and ev.usage.total_prompt_tokens and _has_prefix(body)
+                    and not continuation):
+                bucket = short_hash(json.dumps([sid, ev.agent_key, normalize_model_name(ev.model)]))
+                if bucket in pending:
+                    _restore_prefix(log, pending.pop(bucket), ev, monitor)
+                offsets.pop(bucket, None)
+                monitor.observe(ev, body)
+                offsets[bucket] = end - len(line)
+                if len(offsets) > MAX_BASELINES:
+                    del offsets[next(iter(offsets))]
             if ev and not baseline:
                 pairs.append((ev, breaker.record_event(ev, **details)))
             else:

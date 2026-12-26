@@ -238,6 +238,10 @@ def summarize_events(
             count("fallback_price")
         if ev.status_code < 400 and ev.metering_status == "COMPLETE":
             summary.request_count += 1
+        if ev.prefix_diff:
+            summary.prefix_diffs.append(dict(ev.prefix_diff, turn=idx + 1, model=ev.model))
+            summary.wasted_tokens += ev.prefix_diff["wasted_tokens"]
+            summary.wasted_usd += ev.prefix_diff["wasted_usd"]
         u, c = ev.usage, ev.cost
         confirmed += round(c.total_cost * NANO)
         summary.total_input_tokens += u.input_tokens

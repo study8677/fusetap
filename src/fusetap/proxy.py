@@ -34,6 +34,7 @@ from .models import (
     extract_usage_from_anthropic,
     extract_usage_from_openai,
 )
+from .prefix import PrefixMonitor
 from .pricing import infer_provider
 
 #: Hop-by-hop headers (RFC 7230) that must never be forwarded across proxy hops.
@@ -618,52 +619,6 @@ def _meter(event, raw, encoding, sse, complete):
         event.termination = "unreadable_usage"
 
 
-def _hour_cache(value):
-    if isinstance(value, list):
-        return any(_hour_cache(item) for item in value)
-    if isinstance(value, dict):
-        control = value.get("cache_control")
-        return (isinstance(control, dict) and control.get("ttl") == "1h"
-                or _hour_cache(value.get("content")))
-    return False
-
-
-class PrefixMonitor:
-    """Only the diagnostic label survives this proxy process."""
-    def __init__(self):
-        self.history = {}
-
-    def observe(self, event, body):
-        group = (event.provider, event.model)
-        key = (*group, event.agent_key)
-        messages = body.get("messages") or body.get("contents") or body.get("input") or []
-        system = body.get("system") or body.get("instructions") or body.get("systemInstruction")
-        if isinstance(messages, list):
-            if not system:
-                system = [m for m in messages if isinstance(m, dict) and m.get("role") in ("system", "developer")]
-            first = next((m for m in messages if isinstance(m, dict) and m.get("role") == "user"),
-                         messages[:1])
-        else:
-            first = str(messages)[:256]
-        hashes = [short_hash(stable_json(v)) for v in (system, body.get("tools"), first)]
-        ttl = 3600 if _hour_cache([system, messages, body.get("tools")]) else 300
-        old = self.history.get(key)
-        now = time.time()
-        read = event.usage.cache_read_tokens
-        cause = ""
-        if old and old[2] - read >= max(2, old[2] * 0.5):
-            for i, label in enumerate(("system_prompt_mutated", "tools_mutated", "prefix_mutated")):
-                if old[0][i] != hashes[i]:
-                    cause = label
-                    break
-            if not cause and now - old[1] >= old[3]:
-                cause = "ttl_expired"
-        elif not old and not read and any(k[:2] == group and v[2] for k, v in self.history.items()):
-            cause = "new_subagent_cold_start"
-        self.history[key] = hashes, now, read, ttl
-        return cause
-
-
 def _end_to_end(headers):
     skip = HOP_BY_HOP_HEADERS | _parse_connection_tokens(headers) | {"x-fusetap-agent"}
     return [(k, v) for k, v in headers if k.lower() not in skip]
@@ -674,7 +629,7 @@ class FuseTapProxyServer:
         self.config, self.breaker = config, breaker
         self.output = status_stream or sys.stderr
         self.protected = 0
-        self.monitor = PrefixMonitor()
+        self.monitor = PrefixMonitor(self.breaker.engine)
         self.tasks = set()
         self.thread = None
 
@@ -804,7 +759,7 @@ class FuseTapProxyServer:
             return self._json(writer, conn, 403, {})
         if method == "POST" and path == "/_fusetap/reset":
             br.reset()
-            self.monitor = PrefixMonitor()
+            self.monitor = PrefixMonitor(self.breaker.engine)
         elif method == "POST" and path == "/_fusetap/config":
             obj = json.loads(raw)
             value = obj.get("max_cost") if isinstance(obj, dict) else None
@@ -882,7 +837,8 @@ class FuseTapProxyServer:
                 return self._json(writer, conn, 429, response, [
                     ("x-should-retry", "false"), ("x-fusetap-reason", reason),
                     ("x-fusetap-tripped", str(decision.tripped).lower())])
-            event = RequestEvent(request_id=key, provider=provider, model=model, endpoint=path,
+            event = RequestEvent(request_id=key, session_id=br.session_id, provider=provider,
+                                 model=model, endpoint=path,
                                  request_fingerprint=fp, streaming=stream, error_signature=err,
                                  status_code=502, metering_status="MISSING",
                                  agent_key=provider.value + ":" + agent + ":")
@@ -933,13 +889,9 @@ class FuseTapProxyServer:
                             and (event.termination == "finished" or not copy)):
                         event.metering_status = "NOT_APPLICABLE"
                         event.termination = "rejected"
-                cause = ""
-                if event.metering_status == "COMPLETE":
-                    cause = self.monitor.observe(event, body)
+                self.monitor.observe(event, body)
                 br = self.breaker
                 with br.transaction():
-                    if cause:
-                        br.state.cache_cause = f"[CAUSE: {cause}]"
                     # A lost response can hide a much longer generation than
                     # the solo prediction. Never shrink partial or reserved risk.
                     risk = 0
@@ -949,7 +901,7 @@ class FuseTapProxyServer:
                     br.record_event(event, result=result, risk_floor=risk)
                 label = " METERING DEGRADED" if br.state.unsettled_risk_usd else ""
                 self.log(f"{br.state.capability}{label} {event.status_code} {event.model} "
-                         f"Confirmed ${br.total_cost:.6f} {br.state.cache_cause}")
+                         f"Confirmed ${br.total_cost:.6f} {event.prefix_diff.get('tag', '')}")
         if complete:
             writer.write(conn.send(h.EndOfMessage()))
             await writer.drain()

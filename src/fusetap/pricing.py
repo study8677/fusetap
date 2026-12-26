@@ -425,6 +425,14 @@ class PricingEngine:
             fallback=fallback,
         )
 
+    def cache_miss_cost(self, model: str | None, tokens: int) -> float:
+        """Extra input vs cache-read cost. Never infer a discount from a fallback."""
+        _, price, fallback = self.resolve(model)
+        if fallback or tokens <= 0 or price.input <= price.cache_read:
+            return 0.0
+        cost = tokens * (price.input - price.cache_read) * self.effective_multiplier(model) / PER_MILLION
+        return cost if math.isfinite(cost) and cost > 0 else 0.0
+
     def estimate_cost(
         self, model: str | None, input_tokens: int = 0, output_tokens: int = 0
     ) -> float:

@@ -436,6 +436,8 @@ class CircuitBreaker:
                     self.commit("request_blocked", event, **details)
                 return self._decision(list(event.alerts))
 
+            if event.prefix_diff:
+                self.state.cache_cause = event.prefix_diff["tag"]
             kind = "usage_observed"
             if event.request_id:
                 kind = ("request_completed" if event.metering_status in ("COMPLETE", "NOT_APPLICABLE")
