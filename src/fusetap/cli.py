@@ -1,6 +1,7 @@
 """Command-line interface for FuseTap (stdlib ``argparse`` only).
 
 Subcommands:
+* ``fusetap run``     — wrap a child command in a private loopback proxy
 * ``fusetap proxy``   — start local transparent circuit-breaker reverse proxy
 * ``fusetap watch``   — scan or live-tail local coding-agent JSONL session logs
 * ``fusetap hook``    — process Claude Code / Codex hook JSON from stdin
@@ -19,6 +20,7 @@ import math
 import os
 import sqlite3
 import sys
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -55,7 +57,7 @@ def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: b
         default=5.0,
         metavar="USD",
         help=("Session USD budget must be positive (default 5.0)" if positive_budget
-              else "Session USD budget limit (default 5.0, <= 0 disables)"),
+              else "Session USD budget limit (default 5.0, 0 disables)"),
     )
     parser.add_argument(
         "--max-rate-per-min",
@@ -64,7 +66,7 @@ def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: b
         type=float,
         default=1.0,
         metavar="USD_PER_MIN",
-        help="Sliding-window USD/min burn-rate limit; <= 0 disables (default: 1.0)",
+        help="Sliding-window USD/min burn-rate limit; 0 disables (default: 1.0)",
     )
     parser.add_argument(
         "--max-loop",
@@ -178,7 +180,7 @@ def _cmd_run(args):
     import signal
     import subprocess
     import uuid
-    from .proxy import FuseTapProxyServer, ProxyConfig
+    from .proxy import FuseTapProxyServer, ProxyConfig, shutdown_signals
 
     command = args.child[1:] if args.child[:1] == ["--"] else args.child
     if not command:
@@ -188,26 +190,48 @@ def _cmd_run(args):
     sid = "run-" + uuid.uuid4().hex
     breaker = CircuitBreaker(sid, _build_fuse_config(args), args.home, _engine(args))
     env = os.environ.copy()
-    cfg = ProxyConfig(port=0, upstream=args.upstream)
+    cfg = ProxyConfig(port=args.port, upstream=args.upstream, max_request_bytes=args.max_request_bytes)
     cfg.openai_upstream = env.get("OPENAI_BASE_URL") or cfg.openai_upstream
     cfg.anthropic_upstream = env.get("ANTHROPIC_BASE_URL") or cfg.anthropic_upstream
-    cfg.google_upstream = env.get("GOOGLE_GEMINI_BASE_URL") or cfg.google_upstream
-    with FuseTapProxyServer(cfg, breaker) as server:
+    cfg.google_upstream = (env.get("GOOGLE_GEMINI_BASE_URL") or env.get("GEMINI_API_BASE_URL")
+                           or cfg.google_upstream)
+    # Terminal job control already delivers Ctrl+C to the entire foreground
+    # group. Give unattended commands a private group including their helpers.
+    grouped = not sys.stdin.isatty()
+    with shutdown_signals(interactive=not grouped) as signals, FuseTapProxyServer(cfg, breaker) as server:
+        if signals:
+            return 128 + signals[0]
         server.log(f"FuseTap {breaker.state.capability} {server.url} session={sid}")
         env.update(OPENAI_BASE_URL=server.url + "/v1", ANTHROPIC_BASE_URL=server.url,
-                   GOOGLE_GEMINI_BASE_URL=server.url)
+                   GOOGLE_GEMINI_BASE_URL=server.url, GEMINI_API_BASE_URL=server.url)
         for key in ("no_proxy", "NO_PROXY"):
             env[key] = ",".join(filter(None, [env.get(key) or env.get(key.swapcase()), "127.0.0.1"]))
-        child = subprocess.Popen(command, env=env)
-        def forward(sig, frame):
-            child.send_signal(sig)
-        previous = {sig: signal.signal(sig, forward)
-                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-        try:
-            code = child.wait()
-        finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
+        with subprocess.Popen(command, env=env, start_new_session=grouped) as child:
+            try:
+                while not signals:
+                    try:
+                        child.wait(timeout=.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if signals:
+                    if grouped:
+                        with suppress(ProcessLookupError):
+                            os.killpg(child.pid, signals[0])
+                    else:
+                        child.send_signal(signals[0])
+                    try:
+                        child.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                # Helpers can outlive the group leader after a shutdown signal.
+                if grouped and (signals or child.poll() is None):
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                elif child.poll() is None:
+                    child.kill()
+                code = child.wait()
     if not server.protected:
         server.log("警告：未确认代理接管，未观察到受保护的模型请求。")
     server.log(render_receipt(summarize_session(sid, args.home), base_dir=args.home))
@@ -220,6 +244,7 @@ def _cmd_run(args):
 
 
 def _cmd_proxy(args: argparse.Namespace) -> int:
+    from .control import is_loopback
     from .proxy import ProxyConfig, run_proxy
 
     session_id = args.session or datetime.now().strftime("proxy-%Y%m%d-%H%M%S")
@@ -231,11 +256,12 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         base_dir=args.home,
         engine=engine,
     )
-    if args.host not in ("localhost", "127.0.0.1"):
+    if args.host != "localhost" and not is_loopback(args.host):
         print("Warning: model forwarding is unauthenticated outside loopback.", file=sys.stderr)
     proxy_cfg = ProxyConfig(
         host=args.host,
         port=args.port,
+        max_request_bytes=args.max_request_bytes,
         upstream=args.upstream,
         openai_upstream=args.openai_upstream,
         anthropic_upstream=args.anthropic_upstream,
@@ -263,7 +289,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         session_id=args.session,
         base_dir=args.home,
         follow=bool(args.follow),
-        from_end=args.follow and not args.from_start and any(Path(p).is_dir() for p in args.paths),
+        from_end=args.follow and not args.from_start and any(Path(p).expanduser().is_dir() for p in args.paths),
         status_stream=sys.stderr,
         poll_interval=float(args.poll_interval),
     )
@@ -383,7 +409,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="Run a command behind a private loopback proxy")
     _add_home_arg(run)
     _add_fuse_args(run, include_avalanche_trip=True, positive_budget=True)
-    run.add_argument("--upstream", default="")
+    run.add_argument("--upstream", default="", help="Override all provider base URLs")
+    run.add_argument("--port", type=int, default=0, help="Private loopback port (default: 0, automatic)")
     run.add_argument("child", nargs=argparse.REMAINDER)
     run.set_defaults(_handler=_cmd_run)
 
@@ -391,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_proxy = sub.add_parser(
         "proxy",
         help="Run local transparent reverse proxy with real-time cost & loop fuses",
-        description="Start the local HTTP circuit-breaker proxy for Anthropic & OpenAI APIs.",
+        description="Start the local HTTP circuit-breaker proxy for Anthropic, OpenAI and Gemini APIs.",
     )
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -423,6 +450,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional global price multiplier override (e.g. relay discount/markup)",
     )
     p_proxy.add_argument("--google-upstream", default="https://generativelanguage.googleapis.com")
+    for command in (p_proxy, run):
+        command.add_argument("--max-request-bytes", type=int, default=16 << 20,
+                             help="Maximum wire and decoded generation request size (default: 16777216)")
     _add_home_arg(p_proxy)
     p_proxy.set_defaults(_handler=_cmd_proxy)
 
@@ -617,6 +647,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--width must be between 1 and 4096")
         if not 0 <= getattr(args, "port", 0) <= 65535:
             raise ValueError("--port must be between 0 and 65535")
+        if getattr(args, "max_request_bytes", 1) < 1:
+            raise ValueError("--max-request-bytes must be positive")
         home = get_fusetap_dir(args.home)
         if home.exists() and not home.is_dir():
             raise ValueError(f"Ledger home is not a directory: {home}")

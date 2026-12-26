@@ -84,25 +84,15 @@ _STOP_HOOK_EVENTS = frozenset(
 
 
 def _parse_timestamp(value: Any) -> float:
-    """Parse an ISO-8601 string or numeric UNIX epoch (sec or ms) to float seconds."""
-    if value is None or isinstance(value, bool):
+    """Parse ISO-8601 or epoch seconds, milliseconds, microseconds or nanoseconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return 0.0
-    if isinstance(value, (int, float)):
+    try:
         ts = float(value)
-        if ts > 1e12:  # epoch milliseconds
-            ts /= 1000.0
-        return ts if ts > 0 else 0.0
-    if isinstance(value, str):
+    except OverflowError:
+        return 0.0
+    except ValueError:
         s = value.strip()
-        if not s:
-            return 0.0
-        try:
-            num = float(s)
-            if num > 1e12:
-                num /= 1000.0
-            return num if num > 0 else 0.0
-        except ValueError:
-            pass
         try:
             if s.endswith(("Z", "z")):
                 s = s[:-1] + "+00:00"
@@ -110,9 +100,15 @@ def _parse_timestamp(value: Any) -> float:
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.timestamp()
-        except ValueError:
+        except (OSError, OverflowError, ValueError):
             return 0.0
-    return 0.0
+    if ts >= 1e17:
+        ts /= 1e9
+    elif ts >= 1e14:
+        ts /= 1e6
+    elif ts >= 1e12:
+        ts /= 1e3
+    return ts if 0 < ts <= 253402300799 else 0.0
 
 
 def _extract_timestamp(data: Mapping[str, Any]) -> float:
@@ -1084,7 +1080,10 @@ def _format_status_line(
     event: RequestEvent, decision: BreakerDecision, breaker: CircuitBreaker
 ) -> str:
     ts = event.timestamp or time.time()
-    clock = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    try:
+        clock = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        clock = datetime.fromtimestamp(time.time()).strftime("%H:%M:%S")
     model = event.model or "unknown"
     delta = event.cost.total_cost
     total = breaker.state.total_cost_usd

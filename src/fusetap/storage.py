@@ -13,6 +13,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
+class DatabaseBusyError(TimeoutError):
+    """SQLite could not acquire the session lock within the busy timeout."""
+
+
 def _digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -150,7 +154,7 @@ class SessionStore:
                 yield db
         except sqlite3.OperationalError as exc:
             if _busy(exc):
-                raise TimeoutError(f"session database busy: {self.db_path}") from exc
+                raise DatabaseBusyError(f"session database busy: {self.db_path}") from exc
             raise
 
     def _publish_initial_db(self, inspect):
@@ -209,7 +213,7 @@ class SessionStore:
         db.execute("PRAGMA user_version=1")
 
     def _insert(self, db, state, event):
-        if (event["schema_version"] != 1 or event["session_id"] != self.session
+        if (event.get("schema_version") != 1 or event["session_id"] != self.session
                 or event["sequence"] != state["sequence"] + 1):
             raise ValueError("invalid session, schema or sequence")
         key = event["request_id"] if event["kind"] == "request_completed" else None
@@ -225,7 +229,7 @@ class SessionStore:
                 raise ValueError("journal sequence gap")
             event = _unpack(raw)
             key = event["request_id"] if event["kind"] == "request_completed" else None
-            if (event["session_id"] != self.session or event["sequence"] != seq
+            if (event.get("schema_version") != 1 or event["session_id"] != self.session or event["sequence"] != seq
                     or event["event_id"] != event_id or key != settled or event["amount"] != amount):
                 raise ValueError("event index mismatch")
             yield event
@@ -311,9 +315,11 @@ class SessionStore:
         """Atomically publish a checksummed, replayable JSONL snapshot."""
         dest = Path(dest)
         name = dest.name.lower()
-        if name in {"state.db", "state.db-shm", "state.db-wal", "state.db-journal"} or (
-                dest.parent.resolve() == self.path.resolve() and dest.exists()
-                and name in {"state.json", "events.jsonl", "owner.lock", "runtime.json"}):
+        parent = dest.parent.resolve()
+        in_session = parent.parent == self.path.parent.resolve() or parent == self.path.resolve()
+        if (name in {"state.db", "state.db-shm", "state.db-wal", "state.db-journal"}
+                or (in_session and name in {"owner.lock", "runtime.json", "runtime.tmp"})
+                or (in_session and name in {"state.json", "events.jsonl"} and dest.exists())):
             raise ValueError("cannot overwrite session data")
         out = NamedTemporaryFile(dir=dest.parent, delete=False)
         try:

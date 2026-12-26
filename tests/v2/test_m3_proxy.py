@@ -51,7 +51,7 @@ def test_ambiguous_or_metered(upstream, breaker, status):
     server = serve(upstream, breaker)
     server.config.timeout = .08
     with server as proxy:
-        assert _http_json(proxy.url, "POST", GENERATE, BODY)[0] == (502 if status == "timeout" else status)
+        assert _http_json(proxy.url, "POST", GENERATE, BODY)[0] == (504 if status == "timeout" else status)
     assert breaker.state.in_flight_usd == 0
     if status == 400:
         assert breaker.total_cost == pytest.approx(.001)

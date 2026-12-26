@@ -231,13 +231,15 @@ class CircuitBreaker:
                     setattr(detector, name, value)
 
     @contextmanager
-    def transaction(self, persist=True):
+    def transaction(self, persist=True, *, nowait=False):
         """Refresh after BEGIN IMMEDIATE. Nested actions share the transaction."""
         with self._lock:
             if not persist or self._tx is not None:
                 yield self._tx
                 return
             store = SessionStore(get_fusetap_dir(self.base_dir), self.session_id)
+            if nowait:
+                store.timeout = 0
             try:
                 with store._locked() as (db, data):
                     self._tx = data
@@ -635,9 +637,13 @@ class CircuitBreaker:
                 },
             }
 
-    def status(self, now: float | None = None) -> dict[str, Any]:
+    def status(self, now: float | None = None, *, refresh=False) -> dict[str, Any]:
         """JSON-friendly snapshot for ``fusetap status``-style output."""
         with self._lock:
+            if refresh and self._tx is None:
+                store = SessionStore(get_fusetap_dir(self.base_dir), self.session_id)
+                with store._transaction(inspect=True) as db:
+                    self._restore(store._state(db))
             usd, n = self.window_cost(now)
             return {
                 "session_id": self.session_id,
