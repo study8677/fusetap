@@ -1,0 +1,2 @@
+{"type":"assistant","sessionId":"sample","requestId":"r","message":{"id":"m","model":"claude-sonnet-4-5","content":[{"type":"text","text":"[redacted]"}],"usage":{"input_tokens":10000}}}
+{"type":"assistant","sessionId":"sample","requestId":"r","message":{"id":"m","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"t","name":"Read","input":{}}],"usage":{"input_tokens":10000}}}
