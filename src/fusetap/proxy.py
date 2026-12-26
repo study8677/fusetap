@@ -630,6 +630,16 @@ def _meter(event, raw, encoding, sse, complete):
         event.termination = "unreadable_usage"
 
 
+def _hour_cache(value):
+    if isinstance(value, list):
+        return any(_hour_cache(item) for item in value)
+    if isinstance(value, dict):
+        control = value.get("cache_control")
+        return (isinstance(control, dict) and control.get("ttl") == "1h"
+                or _hour_cache(value.get("content")))
+    return False
+
+
 class PrefixMonitor:
     """Only the diagnostic label survives this proxy process."""
     def __init__(self):
@@ -639,17 +649,21 @@ class PrefixMonitor:
         group = (event.provider, event.model)
         key = (*group, event.agent_key)
         messages = body.get("messages") or body.get("contents") or body.get("input") or []
-        first = messages[:1] if isinstance(messages, list) else str(messages)[:256]
         system = body.get("system") or body.get("instructions") or body.get("systemInstruction")
-        if not system and first and isinstance(first[0], dict) and first[0].get("role") == "system":
-            system = first
+        if isinstance(messages, list):
+            if not system:
+                system = [m for m in messages if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+            first = next((m for m in messages if isinstance(m, dict) and m.get("role") == "user"),
+                         messages[:1])
+        else:
+            first = str(messages)[:256]
         hashes = [short_hash(stable_json(v)) for v in (system, body.get("tools"), first)]
-        ttl = 3600 if '"ttl":"1h"' in stable_json(system) else 300
+        ttl = 3600 if _hour_cache([system, messages, body.get("tools")]) else 300
         old = self.history.get(key)
         now = time.time()
         read = event.usage.cache_read_tokens
         cause = ""
-        if old and read < old[2]:
+        if old and old[2] - read >= max(2, old[2] * 0.5):
             for i, label in enumerate(("system_prompt_mutated", "tools_mutated", "prefix_mutated")):
                 if old[0][i] != hashes[i]:
                     cause = label

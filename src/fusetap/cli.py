@@ -45,14 +45,15 @@ from .receipt import (
 # --------------------------------------------------------------------------- #
 
 
-def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: bool = False) -> None:
+def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: bool = False, positive_budget: bool = False) -> None:
     """Attach standard circuit-breaker threshold arguments to ``parser``."""
     parser.add_argument(
         "--max-cost",
         type=float,
         default=5.0,
         metavar="USD",
-        help="Session USD budget limit; <= 0 disables (default: 5.0)",
+        help=("Session USD budget must be positive (default 5.0)" if positive_budget
+              else "Session USD budget limit (default 5.0, <= 0 disables)"),
     )
     parser.add_argument(
         "--max-rate-per-min",
@@ -183,7 +184,7 @@ def _cmd_run(args):
                 signal.signal(sig, handler)
     if not server.protected:
         server.log("警告：未确认代理接管，未观察到受保护的模型请求。")
-    server.log(render_receipt(summarize_session(sid, args.home)))
+    server.log(render_receipt(summarize_session(sid, args.home), base_dir=args.home))
     if code < 0:
         # Preserve POSIX signal termination after flushing the receipt.
         if -code not in (signal.SIGKILL, signal.SIGSTOP):
@@ -235,7 +236,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         poll_interval=float(args.poll_interval),
     )
     if args.receipt:
-        print(render_receipt(summary, width=args.width))
+        print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
 
 
@@ -261,7 +262,7 @@ def _cmd_receipt(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary.to_dict(), indent=2))
     else:
-        print(render_receipt(summary, width=args.width))
+        print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
 
 
@@ -310,7 +311,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary.to_dict(), indent=2))
     else:
-        print(render_receipt(summary, width=args.width))
+        print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
 
 
@@ -334,7 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="Run a command behind a private loopback proxy")
     _add_home_arg(run)
-    _add_fuse_args(run, include_avalanche_trip=True)
+    _add_fuse_args(run, include_avalanche_trip=True, positive_budget=True)
     run.add_argument("--upstream", default="")
     run.add_argument("child", nargs=argparse.REMAINDER)
     run.set_defaults(_handler=_cmd_run)

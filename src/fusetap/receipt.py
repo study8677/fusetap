@@ -280,7 +280,7 @@ def _progress_bar(rate: float, bar_width: int = 20) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
+def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -> str:
     """Render a shareable, strictly fixed-width monospace ASCII billing receipt.
 
     Every returned line has ``len(line) == width`` and uses only pure 1-column
@@ -481,24 +481,16 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
             else (str(fs.reason) if (fs and fs.reason) else "unknown")
         )
         lines.append(_row(f"STATUS: WARN-ONLY (alerted: {reason_val})", w))
-        ledger_hint = f"Zero-DB ledger: ~/.fusetap/sessions/{sid}.jsonl"
-        if len(ledger_hint) <= inner:
-            lines.append(_row(ledger_hint, w))
-        else:
-            lines.append(_row("Zero-DB ledger:", w))
-            lines.append(_row(f"  ~/.fusetap/sessions/{sid}.jsonl", w))
     else:
         if summary.cache_avalanche_count > 0:
             lines.append(_row("STATUS: ARMED (CACHE AVALANCHE FLAGGED [!])", w))
         else:
             lines.append(_row("STATUS: ARMED // ALL FUSES NOMINAL", w))
-        ledger_hint = f"Zero-DB ledger: ~/.fusetap/sessions/{sid}.jsonl"
-        if len(ledger_hint) <= inner:
-            lines.append(_row(ledger_hint, w))
-        else:
-            lines.append(_row("Zero-DB ledger:", w))
-            lines.append(_row(f"  ~/.fusetap/sessions/{sid}.jsonl", w))
 
+    if not is_tripped and inner:
+        path = str(events_path(summary.session_id or "default", base_dir))
+        lines.append(_row("Zero-DB ledger:", w))
+        lines.extend(_row(path[i:i + inner], w) for i in range(0, len(path), inner))
     lines.append(_rule(w, "="))
 
     # Final defensive invariant guard: every line strictly == w chars

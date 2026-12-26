@@ -439,6 +439,8 @@ class PricingEngine:
         clone.table = dict(self.table)
         clone.default = replace(self.default)
         clone.multiplier = float(multiplier)
+        if not math.isfinite(clone.multiplier) or clone.multiplier <= 0:
+            raise ValueError("pricing multiplier must be finite and positive")
         clone.sources = [*self.sources, "with_multiplier"]
         clone.errors = list(self.errors)
         return clone
