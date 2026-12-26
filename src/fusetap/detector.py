@@ -185,6 +185,7 @@ _VOLATILE_TEXT_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"  # uuid
     r"|\b[0-9a-f]{16,}\b"  # long hex ids
     r"|\b(?:req|msg|call|toolu|chatcmpl|resp)_[A-Za-z0-9]+"  # api ids
+    r"|\b(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
     r"|\d+(?:\.\d+)?(?:ms|s)\b",  # durations only
     re.IGNORECASE,
 )
@@ -195,7 +196,7 @@ def compute_error_signature(status_code: int | None = None, error: Any = None) -
 
     ``error`` may be an API error body (``{"error": {"type", "message"}}``),
     an error dict, an exception or a string (e.g. a failing tool result).
-    Volatile substrings (ids, numbers) are masked before hashing. Returns
+    Volatile substrings (ids, clocks, durations) are masked before hashing. Returns
     ``""`` for success (status < 400 and no error).
     Format: ``"<status|na>:<error_type>:<hash10>"``.
     """
