@@ -41,7 +41,7 @@ def _apply(state, event):
     if kind == "request_admitted":
         state["reserved"][key] = amount
     elif kind == "request_interrupted":
-        state["unsettled"][key] = state["reserved"].pop(key)
+        state["unsettled"][key] = max(state["reserved"].pop(key), amount)
     elif kind == "request_completed":
         state["reserved"].pop(key, None)
         state["unsettled"].pop(key, None)

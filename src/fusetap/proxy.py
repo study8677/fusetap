@@ -866,7 +866,9 @@ class FuseTapProxyServer:
             async with self.client.stream(method, url, headers=_end_to_end(items), content=raw) as response:
                 if event:
                     event.status_code = response.status_code
-                sse = "text/event-stream" in response.headers.get("content-type", "")
+                sse = "text/event-stream" in response.headers.get("content-type", "").lower()
+                if event and sse:
+                    event.streaming = True
                 encoding = response.headers.get("content-encoding", "")
                 fields = _end_to_end(response.headers.multi_items()) + [("connection", "close")]
                 writer.write(conn.send(h.Response(status_code=response.status_code, headers=fields)))
