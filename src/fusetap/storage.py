@@ -82,17 +82,23 @@ class SessionStore:
         self.snapshot = self.path / "state.json"
         self.fault = fault
 
-    def observations(self):
-        """Read only committed, checksum-verified product observations."""
-        with self._locked() as (log, state):
-            log.seek(0)
-            for line in log:
+    def view(self):
+        """Capture a consistent journal prefix without holding the lock during rendering."""
+        with self._locked() as (_, state):
+            end = state["offset"]
+        observations = []
+        with (self.path / "events.jsonl").open("rb") as log:
+            while log.tell() < end:
+                line = log.readline()
+                if not line:
+                    raise ValueError("journal truncated while reading")
                 try:
                     entry = _unpack(line)
                 except ValueError:
                     continue  # recovery already warned
                 if "observation" in entry:
-                    yield entry["observation"]
+                    observations.append(entry["observation"])
+        return state, observations
 
     @contextmanager
     def _locked(self):

@@ -78,7 +78,7 @@ def append_event(event: RequestEvent, base_dir=None):
 def iter_events(session_id, base_dir=None) -> Iterable[RequestEvent]:
     if events_path(session_id, base_dir).is_file():
         store = SessionStore(get_fusetap_dir(base_dir), session_id)
-        for data in store.observations():
+        for data in store.view()[1]:
             yield RequestEvent.from_dict(data)
 
 
@@ -262,11 +262,11 @@ def summarize_events(
 
 def summarize_session(session_id: str, base_dir: str | Path | None = None) -> SessionSummary:
     """Load a session's events + fuse state and aggregate them."""
-    return summarize_events(
-        session_id,
-        load_events(session_id, base_dir),
-        load_fuse_state(session_id, base_dir),
-    )
+    if not events_path(session_id, base_dir).is_file():
+        return SessionSummary(session_id=session_id)
+    state, rows = SessionStore(get_fusetap_dir(base_dir), session_id).view()
+    events = [RequestEvent.from_dict(row) for row in rows]
+    return summarize_events(session_id, events, projected_state(state))
 
 
 __all__ = [

@@ -156,6 +156,8 @@ def _cmd_run(args):
     command = args.child[1:] if args.child[:1] == ["--"] else args.child
     if not command:
         raise ValueError("run requires a command after --")
+    if args.max_cost <= 0:
+        raise ValueError("run requires a positive budget")
     sid = "run-" + uuid.uuid4().hex
     breaker = CircuitBreaker(sid, _build_fuse_config(args), args.home, _engine(args))
     env = os.environ.copy()
@@ -202,6 +204,8 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         base_dir=args.home,
         engine=engine,
     )
+    if args.host not in ("localhost", "127.0.0.1"):
+        print("Warning: model forwarding is unauthenticated outside loopback.", file=sys.stderr)
     proxy_cfg = ProxyConfig(
         host=args.host,
         port=args.port,
@@ -218,6 +222,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     from .watcher import watch_paths
 
     fuse_cfg = _build_fuse_config(args)
+    _engine(args)
     print("FuseTap OBSERVING", file=sys.stderr)
     summary = watch_paths(
         args.paths,
@@ -238,6 +243,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     from .watcher import run_hook_stdin
 
     fuse_cfg = _build_fuse_config(args)
+    _engine(args)
     rc = run_hook_stdin(
         config=fuse_cfg,
         session_id=args.session,

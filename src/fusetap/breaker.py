@@ -251,7 +251,10 @@ class CircuitBreaker:
             request_id = event.request_id
             amount = round(event.cost.total_cost * NANO)
             details.update(observation=event.to_dict(), metering_status=event.metering_status)
-        store._commit(log, self._tx, kind, uuid.uuid4().hex, amount, request_id,
+        op = uuid.uuid4().hex
+        if event and event.tool_call_id and kind in ("tool_started", "tool_finished"):
+            op = f"{self.state.reset_count}:{kind}:{event.tool_call_id}"
+        store._commit(log, self._tx, kind, op, amount, request_id,
                       projection=projection, **details)
         self.state = projected_state(self._tx)
 

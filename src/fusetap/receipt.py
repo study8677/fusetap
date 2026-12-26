@@ -556,12 +556,13 @@ def render_sessions_table(summaries: list[SessionSummary]) -> str:
     if not summaries:
         return "No FuseTap sessions found."
 
-    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    rows: list[tuple[str, ...]] = []
     for s in summaries:
         rows.append(
             (
                 _trunc(s.session_id or "default", 26),
                 _trunc(_breaker_status_text(s), 22),
+                _meter_lines(s)[0],
                 f"{s.request_count}/{s.blocked_count}",
                 _fmt_usd(s.total_cost_usd),
                 f"{s.cache_hit_rate * 100:.1f}%",
@@ -571,7 +572,7 @@ def render_sessions_table(summaries: list[SessionSummary]) -> str:
             )
         )
 
-    headers = ("SESSION", "STATUS", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION")
+    headers = ("SESSION", "STATUS", "CAPABILITY", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION")
     left_aligned = {0, 1}
     widths = [
         max(len(headers[i]), *(len(r[i]) for r in rows))

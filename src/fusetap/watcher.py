@@ -1287,6 +1287,7 @@ def watch_paths(
     """
     path_list: list[Path | str] = [paths] if isinstance(paths, (str, Path)) else list(paths)
     breakers = {}
+    discovered = {}
     first = True
     stop = stop_event or threading.Event()
     try:
@@ -1294,16 +1295,32 @@ def watch_paths(
             for path in _discover_jsonl_files(path_list):
                 if path.is_relative_to(get_sessions_dir(base_dir).resolve()):
                     continue
-                ids = {session_id or _peek_file_session_id(path) or path.stem}
-                if not session_id:
+                stat = path.stat()
+                generation = (stat.st_dev, stat.st_ino)
+                offset, ids = discovered.get(generation, (0, set()))
+                if stat.st_size < offset:
+                    offset, ids = 0, set()
+                if offset == stat.st_size and ids:
+                    continue
+                if session_id:
+                    ids = {session_id}
+                    offset = stat.st_size
+                else:
                     with path.open("rb") as log:
+                        log.seek(offset)
                         for line in log:
+                            if not line.endswith(b"\n"):
+                                break
+                            offset = log.tell()
                             try:
                                 row = json.loads(line)
                             except ValueError:
                                 continue
                             if isinstance(row, dict) and (sid := _extract_session_id(row)):
                                 ids.add(sid)
+                    if not ids:
+                        ids.add(path.stem)
+                discovered[generation] = offset, ids
                 for sid in sorted(ids):
                     if sid not in breakers:
                         breakers[sid] = CircuitBreaker(sid, config, base_dir)
@@ -1467,6 +1484,13 @@ def _handle_locked(data, breaker, now):
         for event, decision in _ingest(transcript_path.strip(), breaker, "hook"):
             ingested_events.append(event)
             all_alerts.extend(decision.alerts)
+
+    if call_id and (is_pre or is_post or is_post_failure):
+        kind = "tool_started" if is_pre else "tool_finished"
+        if f"{breaker.state.reset_count}:{kind}:{call_id}" in breaker._tx["seen"]:
+            decision = breaker.check_before_request(now=ts)
+            return _build_hook_response(allowed=decision.allowed, event_name=raw_event_name,
+                                        breaker=breaker, decision=decision, alerts=all_alerts)
 
     # 2. Extract hook event fields
     model = _extract_model(data)
