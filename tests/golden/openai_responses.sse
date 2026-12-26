@@ -1,0 +1,20 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_sample","object":"response","model":"gpt-5","status":"in_progress","output":[],"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","status":"in_progress","name":"lookup","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":2,"output_index":0,"item_id":"fc_a","delta":"{\"city\":"}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":3,"output_index":0,"item_id":"fc_a","delta":"\"上海\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":4,"output_index":0,"item_id":"fc_a","arguments":"{\"city\":\"上海\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":5,"output_index":0,"item":{"type":"function_call","id":"fc_a","call_id":"call_a","status":"completed","name":"lookup","arguments":"{\"city\":\"上海\"}"}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":6,"response":{"id":"resp_sample","object":"response","status":"completed","model":"gpt-5","output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup","status":"completed","arguments":"{\"city\":\"上海\"}"}],"usage":{"input_tokens":10240,"input_tokens_details":{"cached_tokens":8192},"output_tokens":40,"output_tokens_details":{"reasoning_tokens":9},"total_tokens":10280}}}

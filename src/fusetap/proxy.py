@@ -373,7 +373,15 @@ class _SSEAccumulator:
             if obj.get("error"):
                 self.error_signature = compute_error_signature(error=obj["error"])
             if obj.get("usageMetadata"):
-                self.usage = self.usage.merge_max(extract_usage(self.provider, obj))
+                # Gemini may report the cache split only in a later frame.
+                # Merge cumulative provider counters before subtracting reads.
+                prev, chunk = self.usage, extract_usage(self.provider, obj)
+                prompt = max(prev.total_prompt_tokens, chunk.total_prompt_tokens)
+                candidates = max(prev.output_tokens - prev.reasoning_tokens,
+                                 chunk.output_tokens - chunk.reasoning_tokens)
+                self.usage = prev.merge_max(chunk)
+                self.usage.input_tokens = prompt - self.usage.cache_read_tokens
+                self.usage.output_tokens = candidates + self.usage.reasoning_tokens
                 self.final_usage = True
             return
         if ev_type == "message_delta" and obj.get("usage"):
