@@ -146,7 +146,9 @@ def _resolve_target_session(args: argparse.Namespace) -> str:
         if args.command == "export":
             raise ValueError("export requires a session ID")
         sid = _sessions(args.home)[0]
-    _validate_session_id(sid)
+    else:
+        # Discovered IDs already match their hashed session directories.
+        _validate_session_id(sid)
     if not events_path(sid, args.home).is_file():
         raise ValueError(f"Session '{sid}' not found or unreadable")
     return sid
@@ -619,7 +621,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if home.exists() and not home.is_dir():
             raise ValueError(f"Ledger home is not a directory: {home}")
         return int(handler(args))
-    except sqlite3.DatabaseError as exc:
+    except sqlite3.Error as exc:
         print(f"fusetap {args.command}: Cannot read or update SQLite database: {exc}", file=sys.stderr)
         return 1
     except (KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError) as exc:

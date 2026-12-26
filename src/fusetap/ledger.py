@@ -101,6 +101,7 @@ def _session_id(directory, strict=False):
                 return row[0] if row else None
             if strict:
                 raise ValueError(f"Invalid or uninitialized session database: {db_path}")
+            return None
     legacy = directory / "events.jsonl"
     if legacy.is_file():
         with legacy.open("rb") as log:

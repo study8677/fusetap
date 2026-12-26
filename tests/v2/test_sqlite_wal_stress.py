@@ -195,9 +195,7 @@ def test_legacy_import_retry_and_bad_lines(tmp_path):
     journal.write_bytes(raw)
     with pytest.raises(RuntimeError, match="interrupted migration"):
         store.read()
-    with closing(sqlite3.connect(store.db_path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (0,)
-        assert not db.execute("SELECT * FROM sqlite_master").fetchall()
+    assert not store.db_path.exists()
     with pytest.warns(UserWarning) as alerts:
         fresh = SessionStore(tmp_path, "legacy")
         assert fresh.read() == src.read()
@@ -246,3 +244,74 @@ def test_admission_preserves_integer_exposure(tmp_path):
     assert not br.reserve("over", (remaining + 1) / NANO).allowed
     assert br.reserve("exact", remaining / NANO).allowed
     assert store.read()["reserved"] == {"exact": remaining}
+
+
+def test_truncated_db_never_reimports_stale_legacy_on_write(tmp_path):
+    old = SessionStore(tmp_path / "old", "s")
+    old.record("usage_observed", "old", 200_000_000)
+    store = SessionStore(tmp_path, "s")
+    old.export_jsonl(store.path / "events.jsonl")
+    assert store.record("usage_observed", "new", 900_000_000)["confirmed"] == 1_100_000_000
+    br = CircuitBreaker("s", FuseConfig(max_cost=1), base_dir=tmp_path)
+    assert not br.check_before_request().allowed
+    store.db_path.write_bytes(b"")
+    for action in (br.check_before_request, store.read, lambda: store.view(diagnostics=True),
+                   lambda: store.record("usage_observed", "another", 1)):
+        with pytest.raises(ValueError, match="version"):
+            action()
+        assert store.db_path.read_bytes() == b""
+
+
+def test_existing_unversioned_database_is_never_initialized(tmp_path):
+    store = SessionStore(tmp_path, "s")
+    with closing(sqlite3.connect(store.db_path)) as db:
+        db.execute("CREATE TABLE unrelated (id INTEGER)")
+    original = store.db_path.read_bytes()
+    for action in (store.read, lambda: store.view(diagnostics=True),
+                   lambda: store.record("usage_observed", "new", 1)):
+        with pytest.raises(ValueError, match="version"):
+            action()
+    assert store.db_path.read_bytes() == original
+
+
+def test_sequence_gap_rejected_by_all_writers(tmp_path):
+    from fusetap.ledger import append_event, save_fuse_state
+
+    store = SessionStore(tmp_path, "s")
+    store.record("usage_observed", "one", 10)
+    store.record("usage_observed", "two", 20)
+    with closing(sqlite3.connect(store.db_path)) as db, db:
+        db.execute("DELETE FROM events WHERE sequence=1")
+    br = CircuitBreaker("s", base_dir=tmp_path)
+    event = RequestEvent(session_id="s", model="gpt-5", usage=UsageRecord(output_tokens=10))
+    for action in (lambda: br.record_event(event), lambda: br.reserve("r", .25),
+                   lambda: append_event(event, tmp_path), lambda: save_fuse_state(br.state, tmp_path)):
+        with pytest.raises(ValueError, match="lost"):
+            action()
+    with closing(sqlite3.connect(store.db_path)) as db:
+        assert db.execute("SELECT sequence FROM events").fetchall() == [(2,)]
+        assert db.execute("SELECT sequence FROM session").fetchone() == (2,)
+
+
+def test_export_sync_before_publish_and_reserved_names(tmp_path, monkeypatch):
+    import os
+
+    store = SessionStore(tmp_path, "s")
+    store.record("usage_observed", "one", 1)
+    dest = tmp_path / "out.jsonl"
+    for name in ("STATE.DB", "State.DB-WAL", "State.db-SHM", "STATE.db-Journal"):
+        with pytest.raises(ValueError, match="overwrite"):
+            store.export_jsonl(tmp_path / name)
+
+    def fail_sync(fd):
+        assert os.fstat(fd).st_size > 0
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="sync failed"):
+        store.export_jsonl(dest, overwrite=False)
+    assert not dest.exists()
+    dest.write_bytes(b"original")
+    with pytest.raises(OSError, match="sync failed"):
+        store.export_jsonl(dest)
+    assert dest.read_bytes() == b"original"

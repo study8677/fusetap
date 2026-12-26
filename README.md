@@ -498,9 +498,11 @@ Deleting either path deletes the ledger.
 
 Stop older writers before upgrading. On first access, FuseTap imports the
 session directory's checksummed `events.jsonl` once, preserving the original
-files. It warns about malformed rows and unfinished tails. A sequence gap or
-evidence of lost checkpointed events stops migration. Repair the source and
-retry. The legacy log no longer receives new events after migration.
+files. It warns about malformed rows and unfinished tails. A nonempty log
+with no valid events, a sequence gap or evidence of lost checkpointed events
+stops migration before the database is published. Repair the source and
+retry. Once `state.db` exists, FuseTap never reimports the legacy log, even
+if the database is truncated. Restore a damaged database from a current backup.
 
 The `storage` object in `status --json` and `receipt --json` reports the SQLite
 journal mode, committed event count and health from the same snapshot.

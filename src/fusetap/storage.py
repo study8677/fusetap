@@ -10,7 +10,7 @@ import time
 import warnings
 from contextlib import closing, contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
 def _digest(data):
@@ -132,20 +132,18 @@ class SessionStore:
     def _transaction(self, write=False, *, inspect=False):
         # connect(timeout=...) installs SQLite's busy_timeout in milliseconds.
         try:
-            # Reports must never initialize a damaged or unrelated SQLite
-            # file. A legacy journal without a DB still needs first migration.
-            readonly = inspect and self.db_path.exists()
-            target = self.db_path.absolute().as_uri() + "?mode=ro" if readonly else self.db_path
-            with closing(sqlite3.connect(target, uri=readonly, timeout=self.timeout,
+            if not self.db_path.exists():
+                self._publish_initial_db(inspect)
+            mode = "ro" if inspect else "rw"
+            target = self.db_path.absolute().as_uri() + "?mode=" + mode
+            with closing(sqlite3.connect(target, uri=True, timeout=self.timeout,
                                          isolation_level=None)) as db, db:
-                if not readonly:
+                if not inspect:
+                    # Setting journal_mode can itself write a header to a zero-byte file.
+                    if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                        raise ValueError("unsupported session database version")
                     _enable_wal(db, self.timeout)
                     db.execute("PRAGMA synchronous=FULL")
-                    if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                        db.execute("BEGIN IMMEDIATE")
-                        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                            self._initialize(db)
-                        db.commit()
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                     raise ValueError("unsupported session database version")
@@ -155,7 +153,23 @@ class SessionStore:
                 raise TimeoutError(f"session database busy: {self.db_path}") from exc
             raise
 
-    def _initialize(self, db):
+    def _publish_initial_db(self, inspect):
+        # Commit a self-contained file before publication. Concurrent first
+        # opens can only link one winner and never overwrite a live ledger.
+        with TemporaryDirectory(dir=self.path) as tmp:
+            staged = Path(tmp) / "state.db"
+            with closing(sqlite3.connect(staged, isolation_level=None)) as db, db:
+                db.execute("PRAGMA synchronous=FULL")
+                db.execute("BEGIN IMMEDIATE")
+                self._initialize(db, inspect)
+                db.commit()
+                _enable_wal(db, self.timeout)
+            try:
+                os.link(staged, self.db_path)
+            except FileExistsError:
+                pass
+
+    def _initialize(self, db, inspect):
         db.execute("""CREATE TABLE events (
             sequence INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL,
             settled TEXT UNIQUE, amount INTEGER NOT NULL, payload BLOB NOT NULL)""")
@@ -188,6 +202,8 @@ class SessionStore:
             else:
                 if checkpoint["session_id"] != self.session or checkpoint["sequence"] > state["sequence"]:
                     raise ValueError("journal lost previously checkpointed events")
+        if not state["sequence"] and legacy.exists() and (inspect or legacy.stat().st_size):
+            raise ValueError("journal lost all valid events")
         db.execute("INSERT INTO session VALUES (1, ?, ?, ?)",
                    (self.session, state["sequence"], _pack(state)))
         db.execute("PRAGMA user_version=1")
@@ -218,7 +234,10 @@ class SessionStore:
         row = db.execute("SELECT session_id, sequence, projection FROM session").fetchone()
         if not row or row[0] != self.session:
             raise ValueError("missing or mismatched session")
-        if db.execute("SELECT coalesce(max(sequence), 0) FROM events").fetchone()[0] != row[1]:
+        count, first, last = db.execute(
+            "SELECT count(*), coalesce(min(sequence), 0), coalesce(max(sequence), 0) FROM events"
+        ).fetchone()
+        if count != row[1] or last != row[1] or (count and first != 1):
             raise ValueError("journal lost previously committed events")
         if row[2] is not None:
             try:
@@ -291,14 +310,17 @@ class SessionStore:
     def export_jsonl(self, dest, *, overwrite=True, require_events=False):
         """Atomically publish a checksummed, replayable JSONL snapshot."""
         dest = Path(dest)
-        if dest.name in {"state.db", "state.db-shm", "state.db-wal", "state.db-journal"} or (
+        name = dest.name.lower()
+        if name in {"state.db", "state.db-shm", "state.db-wal", "state.db-journal"} or (
                 dest.parent.resolve() == self.path.resolve() and dest.exists()
-                and dest.name in {"state.json", "events.jsonl", "owner.lock", "runtime.json"}):
+                and name in {"state.json", "events.jsonl", "owner.lock", "runtime.json"}):
             raise ValueError("cannot overwrite session data")
         out = NamedTemporaryFile(dir=dest.parent, delete=False)
         try:
             with out:
                 self.write_jsonl(out, require_events=require_events)
+                out.flush()
+                os.fsync(out.fileno())
             if overwrite:
                 os.replace(out.name, dest)
             else:

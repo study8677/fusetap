@@ -56,5 +56,7 @@ def reset_session(session_id, home):
             if response.status != 200:
                 raise RuntimeError("Active reset rejected")
             return FuseState.from_dict(json.loads(response.read())["state"])
+        except http.client.HTTPException as exc:
+            raise RuntimeError(f"Active proxy control request failed: {exc}") from exc
         finally:
             conn.close()

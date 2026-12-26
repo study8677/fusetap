@@ -151,3 +151,69 @@ assert not forbidden.intersection(sys.modules)
 """
     result = cli("-c", probe, *command, module=False, stdin=(golden / "hook.json").read_text())
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("damaged", [b"not json\n", b'{"partial"'])
+def test_status_on_corrupt_only_legacy_does_not_create_db(cli, tmp_path, damaged):
+    store = SessionStore(get_fusetap_dir(), "legacy")
+    log = store.path / "events.jsonl"
+    log.write_bytes(damaged)
+    for command in ("status", "receipt", "export"):
+        failed(cli(command, "legacy"))
+        assert not store.db_path.exists()
+    old = SessionStore(tmp_path / "old", "legacy")
+    old.record("usage_observed", "paid", 123)
+    old.export_jsonl(log)
+    result = cli("status", "legacy", "--json")
+    assert result.returncode == 0 and store.db_path.exists()
+    assert json.loads(result.stdout)["storage"]["journal_mode"] == "wal"
+    assert store.read()["confirmed"] == 123
+
+
+def test_reset_bad_http_response(cli):
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+    from fusetap.breaker import CircuitBreaker
+    from fusetap.control import active_owner
+
+    br = CircuitBreaker("active")
+    with socket.socket() as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+
+        def respond():
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(5)
+                assert conn.recv(4096).startswith(b"POST /_fusetap/reset ")
+                conn.sendall(b"invalid HTTP response\r\n\r\n")
+
+        with active_owner(br, listener.getsockname()[1]):
+            response = pool.submit(respond)
+            result = cli("reset", "active")
+            response.result()
+    failed(result)
+    assert "control request failed" in result.stderr
+
+
+@pytest.mark.parametrize("source", ["watch", "hook"])
+def test_latest_session_accepts_embedded_id(cli, tmp_path, source):
+    sid = "/abs/sess"
+    row = dict(session_id=sid, model="gpt-5", usage=dict(input_tokens=5000))
+    if source == "watch":
+        path = tmp_path / "input.jsonl"
+        path.write_text(json.dumps(row) + "\n")
+        result = cli("watch", str(path))
+    else:
+        result = cli("hook", stdin=json.dumps(dict(row, hook_event_name="PreToolUse", tool_name="Bash")))
+    assert result.returncode == 0, result.stderr
+    all_sessions = cli("status", "--all", "--json")
+    assert all_sessions.returncode == 0
+    latest, = json.loads(all_sessions.stdout)
+    assert latest["session_id"] == sid
+    for command in ("status", "receipt"):
+        result = cli(command, "--json")
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == latest
+        failed(cli(command, sid))
