@@ -76,16 +76,20 @@ def short_hash(text: str, length: int = 16) -> str:
 _PAYLOAD_KEYS = frozenset({"input", "arguments", "args", "tool_input", "parameters"})
 
 
-def _scrub(obj: Any) -> Any:
+def _scrub(obj: Any, result: bool = False) -> Any:
     """Recursively drop ``VOLATILE_KEYS`` from dicts (tool payloads kept verbatim)."""
     if isinstance(obj, Mapping):
+        result = (result or obj.get("role") in ("tool", "function")
+                  or obj.get("type") in ("tool_result", "function_call_output", "custom_tool_call_output"))
         return {
-            str(k): (v if k in _PAYLOAD_KEYS else _scrub(v))
+            str(k): (v if k in _PAYLOAD_KEYS else _scrub(v, result or k == "functionResponse"))
             for k, v in obj.items()
             if k not in VOLATILE_KEYS
         }
     if isinstance(obj, (list, tuple)):
-        return [_scrub(v) for v in obj]
+        return [_scrub(v, result) for v in obj]
+    if result and isinstance(obj, str):
+        return normalize_tool_text(obj)
     return obj
 
 
@@ -186,9 +190,14 @@ _VOLATILE_TEXT_RE = re.compile(
     r"|\b[0-9a-f]{16,}\b"  # long hex ids
     r"|\b(?:req|msg|call|toolu|chatcmpl|resp)_[A-Za-z0-9]+"  # api ids
     r"|\b(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
-    r"|\d+(?:\.\d+)?(?:ms|s)\b",  # durations only
+    r"|\battempt\s*#?\d+\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:ms|s|seconds?)\b",
     re.IGNORECASE,
 )
+
+
+def normalize_tool_text(text: str) -> str:
+    return _VOLATILE_TEXT_RE.sub("#", text)
 
 
 def compute_error_signature(status_code: int | None = None, error: Any = None) -> str:
@@ -283,7 +292,7 @@ class LoopDetector:
         return nxt
 
     def _alternating(self, dim, value):
-        history = self._history[dim]
+        history = self._history.get(dim, [])
         if not value:
             return 0
         if not history or not history[-1] or value == history[-1]:
@@ -293,7 +302,7 @@ class LoopDetector:
         return 2
 
     def _alert(
-        self, values: Mapping[str, str], streaks: Mapping[str, int], timestamp: float | None
+        self, values: Mapping[str, str], streaks: Mapping[str, int], timestamp: float | None, result: str = ""
     ) -> AlertEvent | None:
         t = self.threshold
         if t <= 0:
@@ -301,9 +310,9 @@ class LoopDetector:
         hits = [(streaks[d], d) for d in self.DIMENSIONS if streaks[d] >= t]
         if not hits:
             for dim, value in values.items():
-                # A model may propose the same tools against changing inputs.
-                # Require a repeating request tail or errors in that case.
-                if dim == "tool_calls" and values["fingerprint"] and not values["error"]:
+                # Proxy actions with changing input need the result-pair
+                # check in observe; raw tool names alone are ambiguous.
+                if dim == "tool_calls" and (values["fingerprint"] or result):
                     continue
                 if self._alternating(dim, value) >= max(4, t):
                     return AlertEvent(kind=ALERT_LOOP_DETECTED, severity=SEVERITY_WARNING,
@@ -346,6 +355,7 @@ class LoopDetector:
         timestamp: float | None = None,
         phase: str = "",
         logical_id: str = "",
+        result: str = "",
     ) -> AlertEvent | None:
         """Record one completed request; returns a loop alert if a streak hit the threshold."""
         values = self._values(fingerprint, tool_calls, error_signature)
@@ -369,13 +379,26 @@ class LoopDetector:
             {"tool_calls", "fingerprint"} if phase == "finish" else set())
         if self._pending_text:
             ignored.add("tool_calls")
-        alert = self._alert(values, streaks, timestamp)
+        alert = self._alert(values, streaks, timestamp, result)
         for dim, value in values.items():
             if dim not in ignored:
                 self._period_length[dim] = self._alternating(dim, value)
                 self._history[dim] = (self._history[dim] + [value])[-2:]
                 self._last[dim] = value
                 self._streak[dim] = streaks[dim]
+        # Pair the preceding result with the next proposed action. This
+        # survives changing assistant prose and success/failure transitions.
+        pair = [values["tool_calls"], result] if result and values["tool_calls"] else []
+        length = self._alternating("cycle", pair)
+        self._period_length["cycle"] = length
+        cycle = (self._history.get("cycle", []) + [pair])[-2:] if pair else []
+        self._history["cycle"] = cycle
+        if (not alert and self.threshold and length >= max(4, self.threshold)
+                and not all(row[1].startswith("ok:") for row in cycle)):
+            return AlertEvent(kind=ALERT_LOOP_DETECTED, severity=SEVERITY_WARNING,
+                              message="Loop detected: alternating tool results (A-B-A-B).",
+                              timestamp=timestamp or time.time(),
+                              details={"dimension": "tool_calls", "period": 2})
         return alert
 
     def reset(self) -> None:

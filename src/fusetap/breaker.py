@@ -295,10 +295,11 @@ class CircuitBreaker:
         if len(self._recent) > 50:
             del self._recent[: len(self._recent) - 50]
 
-    def _observe_detectors(self, event: RequestEvent, ts: float) -> list[AlertEvent]:
+    def _observe_detectors(self, event: RequestEvent, ts: float, result: str) -> list[AlertEvent]:
         alerts: list[AlertEvent] = []
         loop_alert = self.loop_detector.observe(
-            event.request_fingerprint, event.tool_calls, event.error_signature, ts,
+            "" if result.startswith("ok:") else event.request_fingerprint,
+            event.tool_calls, event.error_signature, ts, result=result,
             phase=event.tool_phase, logical_id=event.logical_id
         )
         if loop_alert is not None:
@@ -374,7 +375,7 @@ class CircuitBreaker:
             return self._decision(alerts)
 
     def record_event(
-        self, event: RequestEvent, now: float | None = None, persist: bool = True, **details
+        self, event: RequestEvent, now: float | None = None, persist: bool = True, result: str = "", **details
     ) -> BreakerDecision:
         """Account a completed upstream request and update all fuses.
 
@@ -433,7 +434,7 @@ class CircuitBreaker:
 
             # A cumulative usage update is not a new tool attempt.
             continuation = event.logical_id and self._tx and self._tx.get("logical", {}).get(event.logical_id)
-            alerts = [] if continuation and not event.tool_calls else self._observe_detectors(event, ts)
+            alerts = [] if continuation and not event.tool_calls else self._observe_detectors(event, ts, result)
             warn = self._budget_warning(ts)
             if warn is not None:
                 alerts.append(warn)

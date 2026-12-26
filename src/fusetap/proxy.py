@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import secrets
 import uuid
 from .control import active_owner
@@ -21,6 +22,7 @@ from .detector import (
     compute_error_signature,
     compute_request_fingerprint,
     normalize_tool_calls,
+    normalize_tool_text,
 )
 from .models import (
     Provider,
@@ -182,90 +184,74 @@ def _extract_text_content(content: Any) -> str:
     return str(content) if content is not None else ""
 
 
-def _looks_like_tool_error_text(text: str) -> Any:
-    """Return an error payload if a tool output clearly indicates failure."""
-    stripped = text.strip()
-    if not stripped:
-        return None
-    if stripped[:1] == "{":
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, Mapping):
-                if obj.get("is_error") is True or obj.get("error"):
-                    return obj
-                if obj.get("ok") is False and (obj.get("message") or obj.get("stderr")):
-                    return obj
-        except ValueError:
-            pass
-    lower = stripped.lower()
-    if lower.startswith(("error:", "traceback (most recent call last):", "fatal:")):
-        return stripped
-    return None
+_FAILURE = re.compile(
+    r"^\s*(?:FAILED\b|fatal:|traceback \(most recent call last\):)|\berror:"
+    r"|\b[1-9]\d*\s+(?:failed|errors?)\b|\bexit(?:ed with)? (?:code|status)[:= ]+-?[1-9]\d*\b"
+    r"|command not found|permission denied|no such file or directory", re.I | re.M)
+_SUCCESS = re.compile(r"^\s*(?:ok\b|success\b)|\b(?:\d+ passed|working tree clean|exit code[:= ]+0)\b", re.I)
+
+
+def _tool_results(body):
+    """Yield only the trailing tool turn, never earlier resolved failures."""
+    messages = body.get("messages")
+    if isinstance(messages, list) and messages and isinstance(messages[-1], Mapping):
+        last = messages[-1]
+        if last.get("role") == "user" and isinstance(last.get("content"), list):
+            for block in last["content"]:
+                if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                    yield block.get("content"), block.get("is_error")
+        else:
+            for msg in reversed(messages):
+                if not isinstance(msg, Mapping) or msg.get("role") not in ("tool", "function"):
+                    break
+                yield msg.get("content"), msg.get("is_error")
+    items = body.get("input")
+    if isinstance(items, list):
+        for item in reversed(items):
+            if not isinstance(item, Mapping) or item.get("type") not in (
+                    "function_call_output", "custom_tool_call_output"):
+                break
+            yield item.get("output"), item.get("is_error")
+    contents = body.get("contents")
+    if isinstance(contents, list) and contents and isinstance(contents[-1], Mapping):
+        parts = contents[-1].get("parts")
+        if isinstance(parts, list):
+            for part in parts:
+                fn = part.get("functionResponse") if isinstance(part, Mapping) else None
+                if isinstance(fn, Mapping):
+                    yield fn.get("response"), None
+
+
+def _tool_outcome(body):
+    errors, results = [], []
+    success = True
+    for raw, flag in _tool_results(body):
+        text = _extract_text_content(raw).strip()
+        obj = raw
+        if text.startswith("{") and isinstance(raw, str):
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                pass
+        data = obj if isinstance(obj, Mapping) else {}
+        if data:
+            text = stable_json(data)
+        code = data.get("exit_code", data.get("exitCode"))
+        failed = (flag is True or data.get("is_error") is True or data.get("error")
+                  or data.get("ok") is False or (type(code) is int and code != 0)
+                  or _FAILURE.search(text))
+        if failed:
+            errors.append(text or "tool_error")
+        if not (flag is False or data.get("ok") is True or code == 0 or _SUCCESS.search(text)):
+            success = False
+        results.append(normalize_tool_text(text))
+    signature = compute_error_signature(error="\n".join(errors))
+    outcome = "ok:" if success and not errors else "result:"
+    return signature, outcome + short_hash(stable_json(results)) if results else ""
 
 
 def _extract_request_error_signature(req_json: Mapping[str, Any]) -> str:
-    """Extract an error signature from the latest tool result in a request, if failing.
-
-    Only inspects the trailing user/tool turn so historical resolved errors do
-    not re-trigger loop detection on subsequent turns.
-    """
-    messages = req_json.get("messages")
-    if isinstance(messages, list) and messages:
-        # Anthropic: last message is role="user" with tool_result content blocks
-        last = messages[-1]
-        if isinstance(last, Mapping):
-            role = str(last.get("role") or "").lower()
-            if role == "user" and isinstance(last.get("content"), list):
-                err_texts: list[str] = []
-                for block in last["content"]:
-                    if (
-                        isinstance(block, Mapping)
-                        and block.get("type") == "tool_result"
-                        and block.get("is_error") is True
-                    ):
-                        err_texts.append(_extract_text_content(block.get("content")))
-                if err_texts:
-                    return compute_error_signature(error="\n".join(err_texts))
-            elif role in ("tool", "function"):
-                # OpenAI Chat Completions: check contiguous trailing tool messages
-                err_items: list[str] = []
-                for msg in reversed(messages):
-                    if not isinstance(msg, Mapping):
-                        break
-                    if str(msg.get("role") or "").lower() not in ("tool", "function"):
-                        break
-                    txt = _extract_text_content(msg.get("content"))
-                    err_val = _looks_like_tool_error_text(txt)
-                    if err_val is not None:
-                        err_items.append(
-                            err_val if isinstance(err_val, str) else json.dumps(err_val, sort_keys=True)
-                        )
-                if err_items:
-                    return compute_error_signature(error="\n".join(reversed(err_items)))
-
-    # OpenAI Responses API: input list with trailing function_call_output items
-    inp = req_json.get("input")
-    if isinstance(inp, list) and inp:
-        err_items = []
-        for item in reversed(inp):
-            if not isinstance(item, Mapping):
-                break
-            itype = str(item.get("type") or "")
-            if itype not in ("function_call_output", "custom_tool_call_output"):
-                break
-            out_text = _extract_text_content(item.get("output"))
-            if item.get("is_error") is True:
-                err_items.append(out_text or "tool_error")
-            else:
-                err_val = _looks_like_tool_error_text(out_text)
-                if err_val is not None:
-                    err_items.append(
-                        err_val if isinstance(err_val, str) else json.dumps(err_val, sort_keys=True)
-                    )
-        if err_items:
-            return compute_error_signature(error="\n".join(reversed(err_items)))
-
-    return ""
+    return _tool_outcome(req_json)[0]
 
 
 def _extract_response_tool_calls(provider: Provider, data: Mapping[str, Any]) -> list[str]:
@@ -866,7 +852,10 @@ class FuseTapProxyServer:
                     raw = json.dumps(body).encode()
                     items = [(k, v) for k, v in items if k != "content-encoding"]
             fp = compute_request_fingerprint(model, body)
-            err = _extract_request_error_signature(body)
+            err, result = _tool_outcome(body)
+            # Explicit successes are assessed as action/result pairs, not
+            # raw repeated prompts. Keep the full digest for the ledger.
+            loop_fp = "" if result.startswith("ok:") else fp
             if not isinstance(body.get("generationConfig", {}), dict):
                 raise ValueError("invalid generation config")
             limit = (body.get("max_output_tokens") or body.get("max_tokens")
@@ -879,7 +868,7 @@ class FuseTapProxyServer:
             key = uuid.uuid4().hex
             self.protected += 1
             agent = short_hash(headers.get("x-fusetap-agent", ""))
-            decision = br.reserve(key, estimate, fingerprint=fp, error_signature=err)
+            decision = br.reserve(key, estimate, fingerprint=loop_fp, error_signature=err)
             if not decision.allowed:
                 br.record_blocked(provider, model, path, decision, stream, fp)
                 response = br.build_429_response()
@@ -894,9 +883,9 @@ class FuseTapProxyServer:
                                  request_fingerprint=fp, streaming=stream, error_signature=err,
                                  status_code=502, metering_status="MISSING",
                                  agent_key=provider.value + ":" + agent + ":")
-        await self._relay(method, url, items, raw, event, body, writer, conn)
+        await self._relay(method, url, items, raw, event, body, writer, conn, result if event else "")
 
-    async def _relay(self, method, url, items, raw, event, body, writer, conn):
+    async def _relay(self, method, url, items, raw, event, body, writer, conn, result):
         h = self.h11
         start = time.monotonic()
         copy = bytearray()
@@ -948,7 +937,7 @@ class FuseTapProxyServer:
                 with br.transaction():
                     if cause:
                         br.state.cache_cause = f"[CAUSE: {cause}]"
-                    br.record_event(event)
+                    br.record_event(event, result=result)
                 label = " METERING DEGRADED" if br.state.unsettled_risk_usd else ""
                 self.log(f"{br.state.capability}{label} {event.status_code} {event.model} "
                          f"Confirmed ${br.total_cost:.6f} {br.state.cache_cause}")
