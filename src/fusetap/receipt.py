@@ -18,7 +18,6 @@ from .detector import compute_error_signature, compute_request_fingerprint
 from .ledger import (
     events_path,
     fuse_state_path,
-    sanitize_session_id,
     summarize_events,
     summarize_session,
 )
@@ -138,9 +137,42 @@ def _kv_row(label: str, value: str, width: int, colon_col: int = 24) -> str:
 
 
 def _fmt_usd(amount: float) -> str:
+    if 0 < abs(amount) < .0001:
+        return f"${amount:.9f}".rstrip("0")
     if amount < 0:
         return f"-${abs(amount):.4f}"
     return f"${amount:.4f}"
+
+
+def _fit_usd(amount, width):
+    for precision in range(4, -1, -1):
+        value = f"${amount:.{precision}f}"
+        if len(value) <= width:
+            return value
+    return f"${amount:.1e}"
+
+
+def _meter_lines(summary):
+    fs = summary.fuse_state
+    if not fs:
+        return ["OBSERVING"]
+    label = fs.capability + (" | METERING DEGRADED" if fs.unsettled_risk_usd else "")
+    lines = [label, f"Confirmed       {_fmt_usd(fs.total_cost_usd)}",
+             f"In-flight       {_fmt_usd(fs.in_flight_usd)}",
+             f"Unsettled risk  {_fmt_usd(fs.unsettled_risk_usd)}"]
+    if fs.cache_cause:
+        lines.append(fs.cache_cause)
+        lines.append({
+            "[CAUSE: system_prompt_mutated]": "Keep the system prompt stable.",
+            "[CAUSE: new_subagent_cold_start]": "Reuse a warm agent when possible.",
+            "[CAUSE: ttl_expired]": "Check gaps between calls and cache TTL.",
+            "[CAUSE: tools_mutated]": "Keep tool schemas and ordering stable.",
+        }.get(fs.cache_cause, "Check changes to the early context."))
+    return lines
+
+
+def _savings(amount):
+    return f"{_fmt_usd(-amount)} cache overhead" if amount < 0 else f"{_fmt_usd(amount)} saved"
 
 
 def _fmt_compact_tokens(count: int) -> str:
@@ -254,7 +286,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     # 1. Receipt Header
     lines.append(_rule(w, "="))
     lines.append(_center_row("FUSETAP  //  AGENT COST RECEIPT", w))
-    lines.append(_center_row("LOCAL ZERO-DB COST FUSE", w))
+    lines.extend(_row(line, w) for line in _meter_lines(summary))
     lines.append(_rule(w, "="))
     lines.append(_meta_row("Session", summary.session_id or "default", w))
     lines.append(_meta_row("Date (UTC)", _fmt_utc(summary.started_at), w))
@@ -311,7 +343,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
                 f"{_abbrev_model(raw_model, model_w).ljust(model_w)} "
                 f"{_trunc(str(reqs), req_w).rjust(req_w)} "
                 f"{_trunc(_fmt_compact_tokens(tot_tok), tok_w).rjust(tok_w)} "
-                f"{_trunc(_fmt_usd(cost_usd), cost_w).rjust(cost_w)} "
+                f"{_fit_usd(cost_usd, cost_w).rjust(cost_w)} "
                 f"{_trunc(f'{share:.1f}%', share_w).rjust(share_w)}"
             )
             lines.append(_row(row_str, w))
@@ -357,7 +389,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     lines.append(_row("PROMPT CACHE DIAGNOSTICS", w))
     bar_len = 20 if inner >= 50 else max(6, inner - 28)
     lines.append(_kv_row("Cache Hit Rate", _progress_bar(summary.cache_hit_rate, bar_len), w))
-    savings_str = f"{_fmt_usd(summary.cache_savings_usd)} saved"
+    savings_str = _savings(summary.cache_savings_usd)
     lines.append(_kv_row("Est. Cache Savings", savings_str, w))
     if summary.cache_avalanche_count > 0:
         avalanche_str = f"[!] {summary.cache_avalanche_count} detected"
@@ -398,7 +430,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
             turn_num = int(turn.get("index", 0)) + 1
             turn_label = f"#{turn_num:02d}" if turn_w >= 4 and turn_num < 100 else f"#{turn_num}"
             t_model = _abbrev_model(str(turn.get("model", "unknown")), t_model_w)
-            t_cost = _fmt_usd(float(turn.get("cost_usd", 0.0)))
+            t_cost = _fit_usd(float(turn.get("cost_usd", 0.0)), t_cost_w)
             t_hit = max(0.0, min(1.0, float(turn.get("cache_hit_rate", 0.0)))) * 100.0
             t_tag = _turn_tag(list(turn.get("alerts") or []))
             t_row = (
@@ -484,6 +516,7 @@ def render_status(summary: SessionSummary) -> str:
     models = ", ".join(summary.model_breakdown.keys()) if summary.model_breakdown else "none"
     out = [
         f"FuseTap Session : {sid}",
+        *_meter_lines(summary),
         f"Breaker Status  : {status}",
         f"Started (UTC)   : {_fmt_utc(summary.started_at)}  (duration {_fmt_duration(summary.duration_sec)})",
         f"Requests        : {summary.request_count} ok / {summary.blocked_count} blocked",
@@ -496,7 +529,7 @@ def render_status(summary: SessionSummary) -> str:
         ),
         (
             f"Prompt Cache    : {summary.cache_hit_rate * 100:.1f}% hit  |  "
-            f"{_fmt_usd(summary.cache_savings_usd)} saved  |  avalanches: {avalanche_note}"
+            f"{_savings(summary.cache_savings_usd)}  |  avalanches: {avalanche_note}"
         ),
         f"Models          : {_ascii_clean(models)}",
     ]

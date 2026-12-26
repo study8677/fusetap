@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -26,8 +28,6 @@ from .ledger import (
     fuse_state_path,
     get_latest_session_id,
     list_sessions,
-    reset_fuse_state,
-    sanitize_session_id,
     summarize_session,
 )
 from .models import FuseConfig
@@ -101,6 +101,8 @@ def _build_fuse_config(args: argparse.Namespace) -> FuseConfig:
     """
     raw_cost = getattr(args, "max_cost", 5.0)
     raw_rate = getattr(args, "max_rate_per_min", 1.0)
+    if not all(math.isfinite(v) and v >= 0 for v in (raw_cost, raw_rate)):
+        raise ValueError("cost and rate must be finite and nonnegative")
     max_cost = float(raw_cost) if (raw_cost is not None and raw_cost > 0) else 0.0
     max_rate = float(raw_rate) if (raw_rate is not None and raw_rate > 0) else 0.0
     return FuseConfig(
@@ -137,18 +139,63 @@ def _resolve_target_session(
 # --------------------------------------------------------------------------- #
 
 
+def _engine(args):
+    engine = PricingEngine(multiplier=getattr(args, "multiplier", None),
+                           pricing_file=args.home / "pricing.json" if args.home else None)
+    if engine.errors:
+        raise ValueError(", ".join(engine.errors))
+    return engine
+
+
+def _cmd_run(args):
+    import signal
+    import subprocess
+    import uuid
+    from .proxy import FuseTapProxyServer, ProxyConfig
+
+    command = args.child[1:] if args.child[:1] == ["--"] else args.child
+    if not command:
+        raise ValueError("run requires a command after --")
+    sid = "run-" + uuid.uuid4().hex
+    breaker = CircuitBreaker(sid, _build_fuse_config(args), args.home, _engine(args))
+    env = os.environ.copy()
+    cfg = ProxyConfig(port=0, upstream=args.upstream)
+    cfg.openai_upstream = env.get("OPENAI_BASE_URL") or cfg.openai_upstream
+    cfg.anthropic_upstream = env.get("ANTHROPIC_BASE_URL") or cfg.anthropic_upstream
+    cfg.google_upstream = env.get("GOOGLE_GEMINI_BASE_URL") or cfg.google_upstream
+    with FuseTapProxyServer(cfg, breaker) as server:
+        server.log(f"FuseTap {breaker.state.capability} {server.url} session={sid}")
+        env.update(OPENAI_BASE_URL=server.url + "/v1", ANTHROPIC_BASE_URL=server.url,
+                   GOOGLE_GEMINI_BASE_URL=server.url)
+        for key in ("no_proxy", "NO_PROXY"):
+            env[key] = ",".join(filter(None, [env.get(key) or env.get(key.swapcase()), "127.0.0.1"]))
+        child = subprocess.Popen(command, env=env)
+        def forward(sig, frame):
+            child.send_signal(sig)
+        previous = {sig: signal.signal(sig, forward)
+                    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            code = child.wait()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+    if not server.protected:
+        server.log("警告：未确认代理接管，未观察到受保护的模型请求。")
+    server.log(render_receipt(summarize_session(sid, args.home)))
+    if code < 0:
+        # Preserve POSIX signal termination after flushing the receipt.
+        if -code not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
+    return code
+
+
 def _cmd_proxy(args: argparse.Namespace) -> int:
     from .proxy import ProxyConfig, run_proxy
 
-    session_id = sanitize_session_id(
-        args.session or datetime.now().strftime("proxy-%Y%m%d-%H%M%S")
-    )
+    session_id = args.session or datetime.now().strftime("proxy-%Y%m%d-%H%M%S")
     fuse_cfg = _build_fuse_config(args)
-    engine = (
-        PricingEngine(multiplier=args.multiplier)
-        if args.multiplier is not None
-        else None
-    )
+    engine = _engine(args)
     breaker = CircuitBreaker.from_ledger(
         session_id,
         config=fuse_cfg,
@@ -161,6 +208,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         upstream=args.upstream,
         openai_upstream=args.openai_upstream,
         anthropic_upstream=args.anthropic_upstream,
+        google_upstream=args.google_upstream,
     )
     rc = run_proxy(proxy_cfg, breaker)
     return int(rc) if isinstance(rc, int) else 0
@@ -170,12 +218,15 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     from .watcher import watch_paths
 
     fuse_cfg = _build_fuse_config(args)
+    print("FuseTap OBSERVING", file=sys.stderr)
     summary = watch_paths(
         args.paths,
         config=fuse_cfg,
         session_id=args.session,
         base_dir=args.home,
         follow=bool(args.follow),
+        from_end=args.follow and not args.from_start and any(Path(p).is_dir() for p in args.paths),
+        status_stream=sys.stderr,
         poll_interval=float(args.poll_interval),
     )
     if args.receipt:
@@ -275,6 +326,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
+    run = sub.add_parser("run", help="Run a command behind a private loopback proxy")
+    _add_home_arg(run)
+    _add_fuse_args(run, include_avalanche_trip=True)
+    run.add_argument("--upstream", default="")
+    run.add_argument("child", nargs=argparse.REMAINDER)
+    run.set_defaults(_handler=_cmd_run)
+
     # 1. fusetap proxy
     p_proxy = sub.add_parser(
         "proxy",
@@ -310,6 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional global price multiplier override (e.g. relay discount/markup)",
     )
+    p_proxy.add_argument("--google-upstream", default="https://generativelanguage.googleapis.com")
     _add_home_arg(p_proxy)
     p_proxy.set_defaults(_handler=_cmd_proxy)
 
@@ -349,6 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=60,
         help="Receipt character width when --receipt is set (default: 60)",
     )
+    p_watch.add_argument("--from-start", action="store_true")
     _add_home_arg(p_watch)
     p_watch.set_defaults(_handler=_cmd_watch)
 
@@ -490,6 +550,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return int(handler(args))
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"fusetap: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 
