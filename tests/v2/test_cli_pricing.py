@@ -44,10 +44,13 @@ def test_missing_reset(cli):
     assert (result.returncode != 0, fuse_state_path("absent").exists()) == (True, False)
 
 
-def test_default_dependencies():
-    config = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())
-    for name in ("httpx", "h11"):
-        assert any(dep.startswith(name) for dep in config["project"]["dependencies"]), name
+def test_dependency_extras():
+    project = tomllib.loads((Path(__file__).parents[2] / "pyproject.toml").read_text())["project"]
+    assert project["dependencies"] == []
+    extras = project["optional-dependencies"]
+    assert {dep.split(">")[0] for dep in extras["proxy"]} == {"httpx", "h11"}
+    assert set(extras["proxy"]) <= set(extras["dev"])
+    assert any(dep.startswith("pytest") for dep in extras["dev"])
 
 
 def test_run_child(cli):
