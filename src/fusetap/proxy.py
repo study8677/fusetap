@@ -145,12 +145,19 @@ MAX_BODY = 16 << 20
 
 
 def _decode(raw, encoding):
+    encoding = (encoding or "").strip().lower()
     if not encoding or encoding == "identity":
         return raw
     if encoding not in ("gzip", "deflate"):
         raise ValueError("unsupported encoding")
     decoder = zlib.decompressobj(31 if encoding == "gzip" else 15)
-    data = decoder.decompress(raw, MAX_BODY + 1)
+    try:
+        data = decoder.decompress(raw, MAX_BODY + 1)
+    except zlib.error:
+        if encoding != "deflate":
+            raise
+        decoder = zlib.decompressobj(-15)
+        data = decoder.decompress(raw, MAX_BODY + 1)
     if len(data) > MAX_BODY or not decoder.eof or decoder.unused_data:
         raise ValueError("invalid or oversized encoding")
     return data
@@ -265,6 +272,13 @@ def _extract_response_tool_calls(provider: Provider, data: Mapping[str, Any]) ->
     """Extract normalized tool calls from a non-streaming LLM response body."""
     raw_calls: list[Any] = []
 
+    if provider == Provider.GOOGLE:
+        for candidate in data.get("candidates") or []:
+            content = candidate.get("content") if isinstance(candidate, Mapping) else None
+            if isinstance(content, Mapping):
+                raw_calls.extend(part for part in content.get("parts") or []
+                                 if isinstance(part, Mapping) and isinstance(part.get("functionCall"), Mapping))
+
     # Anthropic Messages: content[].type == "tool_use"
     content = data.get("content")
     if isinstance(content, list):
@@ -313,6 +327,7 @@ class _SSEAccumulator:
         self.provider = provider
         self.model = initial_model
         self.final_usage = False
+        self._google_tools: list[str] = []
         self.usage = UsageRecord()
         self.error_signature: str = ""
 
@@ -365,6 +380,9 @@ class _SSEAccumulator:
     def _consume_payload(self, obj: Mapping[str, Any]) -> None:
         ev_type = obj.get("type")
         if self.provider == Provider.GOOGLE:
+            self._google_tools.extend(_extract_response_tool_calls(self.provider, obj))
+            if obj.get("error"):
+                self.error_signature = compute_error_signature(error=obj["error"])
             if obj.get("usageMetadata"):
                 self.usage = self.usage.merge_max(extract_usage(self.provider, obj))
                 self.final_usage = True
@@ -570,7 +588,7 @@ class _SSEAccumulator:
             slot = self._openai_resp_tools[key]
             raw.append({"name": slot["name"] or "tool", "arguments": slot.get("arguments", "")})
 
-        return normalize_tool_calls(raw)
+        return self._google_tools + normalize_tool_calls(raw)
 
 
 # --------------------------------------------------------------------------- #
@@ -604,7 +622,7 @@ def _meter(event, raw, encoding, sse, complete):
                 event.model = str(obj.get("model") or event.model)
                 event.usage = event.usage.merge_max(extract_usage(event.provider, obj))
                 event.tool_calls.extend(_extract_response_tool_calls(event.provider, obj))
-                if event.status_code >= 400:
+                if event.status_code >= 400 or obj.get("error"):
                     event.error_signature = compute_error_signature(event.status_code, obj)
         if not event.usage.is_empty:
             event.metering_status = "COMPLETE" if final and complete else "PARTIAL"
@@ -811,8 +829,10 @@ class FuseTapProxyServer:
         provider = _detect_provider(path, headers)
         base = _resolve_upstream(self.config, provider)
         base = base.rstrip("/")
-        if base.endswith("/v1") and target.startswith("/v1/"):
-            base = base[:-3]
+        for prefix in ("/v1", "/v1beta", "/v1alpha"):
+            if base.endswith(prefix) and target.startswith(prefix + "/"):
+                base = base.removesuffix(prefix)
+                break
         url = base + target
         event = None
         body = {}
