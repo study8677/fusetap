@@ -244,6 +244,7 @@ class LoopDetector:
     def __init__(self, max_loop: int = 3) -> None:
         self.max_loop = int(max_loop)
         self._history = {d: [] for d in self.DIMENSIONS}
+        self._period_length = {d: 0 for d in self.DIMENSIONS}
         self._last: dict[str, str] = {d: "" for d in self.DIMENSIONS}
         self._streak: dict[str, int] = {d: 0 for d in self.DIMENSIONS}
 
@@ -279,6 +280,16 @@ class LoopDetector:
                 nxt[dim] = 1
         return nxt
 
+    def _alternating(self, dim, value):
+        history = self._history[dim]
+        if not value:
+            return 0
+        if not history or not history[-1] or value == history[-1]:
+            return 1
+        if len(history) >= 2 and value == history[-2]:
+            return max(2, self._period_length[dim]) + 1
+        return 2
+
     def _alert(
         self, values: Mapping[str, str], streaks: Mapping[str, int], timestamp: float | None
     ) -> AlertEvent | None:
@@ -287,9 +298,12 @@ class LoopDetector:
             return None
         hits = [(streaks[d], d) for d in self.DIMENSIONS if streaks[d] >= t]
         if not hits:
-            for dim, history in self._history.items():
-                if (len(history) == 3 and all(history) and history[0] == history[2]
-                        and values[dim] == history[1] != history[0]):
+            for dim, value in values.items():
+                # A model may propose the same tools against changing inputs.
+                # Require a repeating request tail or errors in that case.
+                if dim == "tool_calls" and values["fingerprint"] and not values["error"]:
+                    continue
+                if self._alternating(dim, value) >= max(4, t):
                     return AlertEvent(kind=ALERT_LOOP_DETECTED, severity=SEVERITY_WARNING,
                                       message=f"Loop detected: alternating {dim} (A-B-A-B).",
                                       timestamp=timestamp or time.time(),
@@ -332,24 +346,28 @@ class LoopDetector:
     ) -> AlertEvent | None:
         """Record one completed request; returns a loop alert if a streak hit the threshold."""
         values = self._values(fingerprint, tool_calls, error_signature)
-        streaks = self._next(values)
-        # A changed failure is progress even when the command itself is identical.
-        if phase == "finish" and self._last["error"] and values["error"] != self._last["error"]:
+        # Completed successes and changed outcomes interrupt blind retries.
+        # Keep the error stream independent so A/B failures still trip.
+        if phase == "finish" and (not values["error"] or values["error"] != self._last["error"]):
             for dim in ("tool_calls", "fingerprint"):
-                self._streak[dim] = 0
+                self._streak[dim] = self._period_length[dim] = 0
                 self._history[dim] = []
+                self._last[dim] = ""
+        streaks = self._next(values)
         ignored = {"error"} if phase == "start" else (
             {"tool_calls", "fingerprint"} if phase == "finish" else set())
         alert = self._alert(values, streaks, timestamp)
         for dim, value in values.items():
             if dim not in ignored:
-                self._history[dim] = (self._history[dim] + [value])[-3:]
+                self._period_length[dim] = self._alternating(dim, value)
+                self._history[dim] = (self._history[dim] + [value])[-2:]
                 self._last[dim] = value
                 self._streak[dim] = streaks[dim]
         return alert
 
     def reset(self) -> None:
         self._history = {d: [] for d in self.DIMENSIONS}
+        self._period_length = {d: 0 for d in self.DIMENSIONS}
         self._last = {d: "" for d in self.DIMENSIONS}
         self._streak = {d: 0 for d in self.DIMENSIONS}
 

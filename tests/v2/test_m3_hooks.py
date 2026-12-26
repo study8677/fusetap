@@ -83,3 +83,12 @@ def test_stop_fields(field):
     result = json.loads(out.getvalue())
     assert not result["continue"]
     assert "decision" not in result and "hookSpecificOutput" not in result
+
+
+def test_proxy_repeating_inputs(upstream):
+    br = CircuitBreaker("live", config=FuseConfig(max_loop=3))
+    with serve(upstream, br) as proxy:
+        codes = [_http_json(proxy.url, "POST", GENERATE, dict(BODY, input=cmd))[0]
+                 for cmd in ["make", "pytest"] * 2]
+    assert codes == [200, 200, 200, 429]
+    assert upstream.hit_count == 3
