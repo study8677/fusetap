@@ -111,7 +111,6 @@ def test_gate_b(upstream, breaker, monkeypatch):
     upstream.custom_handler = hold
     upstream._server.socket.listen(64)
     with serve(upstream, breaker) as proxy, ThreadPoolExecutor(20) as pool:
-        proxy._httpd.socket.listen(64)
         futures = [pool.submit(send, i) for i in range(20)]
         try:
             with decisions:

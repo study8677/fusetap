@@ -1,32 +1,20 @@
-"""Local transparent HTTP reverse proxy for FuseTap.
-
-Intercepts Anthropic (``/v1/messages``) and OpenAI (``/v1/chat/completions``,
-``/v1/responses``) traffic using Python's standard library only:
-
-* Pre-request interception against :class:`fusetap.breaker.CircuitBreaker` —
-  returns HTTP 429 immediately without touching upstream when the fuse is open.
-* Transparent forwarding for both non-streaming JSON and real-time SSE
-  (``text/event-stream``) responses, flushing every SSE line to the client as
-  soon as it arrives from upstream while incrementally parsing token usage and
-  tool calls.
-* Built-in ``GET /_fusetap/health`` and ``GET /_fusetap/status`` endpoints.
-"""
-
+"""Async loopback HTTP/1.1 reverse proxy with a bounded metering tap."""
 from __future__ import annotations
 
-import datetime
-import gzip
-import http.client
-import http.server
+import asyncio
+import math
+import secrets
+import uuid
+from .control import active_owner
+from .detector import stable_json, short_hash
 import json
-import ssl
 import sys
 import threading
 import time
 import urllib.parse
 import zlib
 from dataclasses import dataclass
-from typing import Any, Mapping, TextIO
+from typing import Any, Mapping
 
 from .breaker import CircuitBreaker
 from .detector import (
@@ -35,12 +23,6 @@ from .detector import (
     normalize_tool_calls,
 )
 from .models import (
-    ALERT_BUDGET_WARNING,
-    ALERT_CACHE_AVALANCHE,
-    ALERT_FUSE_TRIPPED,
-    ALERT_LOOP_DETECTED,
-    BreakerDecision,
-    FuseReason,
     Provider,
     RequestEvent,
     UsageRecord,
@@ -67,17 +49,8 @@ HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     }
 )
 
-_ANTHROPIC_PREFIXES = ("/v1/messages",)
 _OPENAI_PATHS = ("/v1/chat/completions", "/v1/responses")
 _OPENAI_CHAT_PATHS = ("/v1/chat/completions", "/chat/completions")
-
-_CLIENT_DISCONNECT_ERRORS = (
-    BrokenPipeError,
-    ConnectionResetError,
-    ConnectionAbortedError,
-    OSError,
-)
-
 
 @dataclass
 class ProxyConfig:
@@ -88,6 +61,7 @@ class ProxyConfig:
     upstream: str = ""
     openai_upstream: str = "https://api.openai.com"
     anthropic_upstream: str = "https://api.anthropic.com"
+    google_upstream: str = "https://generativelanguage.googleapis.com"
     timeout: float = 120.0
     inject_stream_usage: bool = True
 
@@ -107,6 +81,8 @@ def _detect_provider(
 ) -> Provider:
     """Classify the upstream provider from endpoint path, headers, or model."""
     norm = path.rstrip("/") or "/"
+    if "/models/" in norm and ":" in norm or "x-goog-api-key" in headers:
+        return Provider.GOOGLE
     if norm == "/v1/messages" or norm.startswith("/v1/messages/") or norm == "/messages":
         return Provider.ANTHROPIC
     if (
@@ -136,40 +112,21 @@ def _is_llm_endpoint(method: str, path: str) -> bool:
     if method.upper() != "POST":
         return False
     norm = path.rstrip("/") or "/"
-    if norm == "/v1/messages" or (
-        norm.startswith("/v1/messages/") and not norm.endswith("/count_tokens")
-    ):
-        return True
-    if norm == "/messages":
-        return True
-    if norm in _OPENAI_PATHS or norm in ("/chat/completions", "/responses"):
-        return True
-    if norm.startswith("/v1/chat/completions/") or norm.startswith("/v1/responses/"):
-        return True
-    return False
+    return norm in (*_OPENAI_PATHS, "/chat/completions", "/responses", "/v1/messages", "/messages") or (
+        "/models/" in norm and norm.endswith((":generateContent", ":streamGenerateContent")))
 
 
 def _resolve_upstream(config: ProxyConfig, provider: Provider) -> str:
     """Pick the upstream base URL for a request."""
     if config.upstream:
         return config.upstream
+    if provider is Provider.GOOGLE:
+        return config.google_upstream
     if provider is Provider.ANTHROPIC:
         return config.anthropic_upstream
     if provider is Provider.OPENAI:
         return config.openai_upstream
     return config.openai_upstream
-
-
-def _join_upstream_path(base_path: str, request_target: str) -> str:
-    """Join an upstream URL's base path with the client's request target."""
-    base = base_path.rstrip("/")
-    req = request_target if request_target.startswith("/") else "/" + request_target
-    if not base:
-        return req or "/"
-    req_only_path = urllib.parse.urlsplit(req).path
-    if req_only_path == base or req_only_path.startswith(base + "/"):
-        return req
-    return base + req
 
 
 def _parse_connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
@@ -184,33 +141,19 @@ def _parse_connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
     return extra
 
 
-def _decompress_body(raw: bytes, content_encoding: str) -> bytes:
-    """Decompress gzip/deflate response bytes for JSON inspection."""
-    if not raw:
+MAX_BODY = 16 << 20
+
+
+def _decode(raw, encoding):
+    if not encoding or encoding == "identity":
         return raw
-    enc = (content_encoding or "").lower()
-    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
-        try:
-            return gzip.decompress(raw)
-        except (OSError, EOFError, zlib.error):
-            return raw
-    if "deflate" in enc:
-        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
-            try:
-                return zlib.decompress(raw, wbits)
-            except zlib.error:
-                continue
-    return raw
-
-
-def _try_parse_json(raw: bytes) -> Any:
-    """Best-effort UTF-8 JSON parse; returns None on failure."""
-    if not raw:
-        return None
-    try:
-        return json.loads(raw.decode("utf-8", errors="replace"))
-    except ValueError:
-        return None
+    if encoding not in ("gzip", "deflate"):
+        raise ValueError("unsupported encoding")
+    decoder = zlib.decompressobj(31 if encoding == "gzip" else 15)
+    data = decoder.decompress(raw, MAX_BODY + 1)
+    if len(data) > MAX_BODY or not decoder.eof or decoder.unused_data:
+        raise ValueError("invalid or oversized encoding")
+    return data
 
 
 def _extract_text_content(content: Any) -> str:
@@ -369,6 +312,7 @@ class _SSEAccumulator:
     def __init__(self, provider: Provider, initial_model: str = "") -> None:
         self.provider = provider
         self.model = initial_model
+        self.final_usage = False
         self.usage = UsageRecord()
         self.error_signature: str = ""
 
@@ -398,20 +342,6 @@ class _SSEAccumulator:
             payload = line[5:]
             if payload.startswith(" "):
                 payload = payload[1:]
-            stripped = payload.strip()
-            if not stripped or stripped == "[DONE]":
-                self._data_lines.clear()
-                return
-            # Fast path: standard single-line JSON SSE event
-            if not self._data_lines:
-                try:
-                    obj = json.loads(stripped)
-                except ValueError:
-                    self._data_lines.append(payload)
-                    return
-                if isinstance(obj, Mapping):
-                    self._consume_payload(obj)
-                return
             self._data_lines.append(payload)
 
     def flush(self) -> None:
@@ -434,6 +364,16 @@ class _SSEAccumulator:
 
     def _consume_payload(self, obj: Mapping[str, Any]) -> None:
         ev_type = obj.get("type")
+        if self.provider == Provider.GOOGLE:
+            if obj.get("usageMetadata"):
+                self.usage = self.usage.merge_max(extract_usage(self.provider, obj))
+                self.final_usage = True
+            return
+        if ev_type == "message_delta" and obj.get("usage"):
+            self.final_usage = True
+        if ev_type in ("response.completed", "response.incomplete") or (
+                self.provider == Provider.OPENAI and obj.get("usage")):
+            self.final_usage = True
 
         # --- Anthropic SSE events ---
         if ev_type == "message_start":
@@ -555,7 +495,7 @@ class _SSEAccumulator:
                                 self._openai_resp_order.append(key)
                             self._openai_resp_tools[key] = {
                                 "name": str(item.get("name") or "tool"),
-                                "arguments": item.get("arguments") or "",
+                                "arguments": item.get("arguments") or item.get("input") or "",
                             }
 
         if ev_type in ("response.output_item.added", "response.output_item.done"):
@@ -573,15 +513,15 @@ class _SSEAccumulator:
                     self._openai_resp_order.append(key)
                     self._openai_resp_tools[key] = {
                         "name": str(item.get("name") or "tool"),
-                        "arguments": str(item.get("arguments") or ""),
+                        "arguments": str(item.get("arguments") or item.get("input") or ""),
                     }
                 else:
                     if item.get("name"):
                         self._openai_resp_tools[key]["name"] = str(item["name"])
-                    if item.get("arguments"):
-                        self._openai_resp_tools[key]["arguments"] = str(item["arguments"])
+                    if item.get("arguments") or item.get("input"):
+                        self._openai_resp_tools[key]["arguments"] = item.get("arguments") or item["input"]
 
-        elif ev_type == "response.function_call_arguments.delta":
+        elif ev_type in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
             key = str(
                 obj.get("item_id")
                 or f"idx:{obj.get('output_index', 0)}"
@@ -638,813 +578,338 @@ class _SSEAccumulator:
 # --------------------------------------------------------------------------- #
 
 
-class _FuseTapHTTPServer(http.server.ThreadingHTTPServer):
-    """ThreadingHTTPServer subclass wired to a :class:`FuseTapProxyServer`."""
-
-    daemon_threads = True
-    allow_reuse_address = True
-    block_on_close = False
-
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        handler_class: type[http.server.BaseHTTPRequestHandler],
-        *,
-        proxy: "FuseTapProxyServer",
-    ) -> None:
-        self.proxy = proxy
-        super().__init__(server_address, handler_class)
-
-
-class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
-    """Handles incoming HTTP requests and proxies them with circuit-breaking."""
-
-    protocol_version = "HTTP/1.1"
-    server: _FuseTapHTTPServer
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        # Suppress default stderr Apache-style logs; FuseTap emits its own status lines.
-        return
-
-    def do_GET(self) -> None:
-        self._handle_request()
-
-    def do_POST(self) -> None:
-        self._handle_request()
-
-    def do_PUT(self) -> None:
-        self._handle_request()
-
-    def do_PATCH(self) -> None:
-        self._handle_request()
-
-    def do_DELETE(self) -> None:
-        self._handle_request()
-
-    def do_HEAD(self) -> None:
-        self._handle_request()
-
-    def do_OPTIONS(self) -> None:
-        self._handle_request()
-
-    # ------------------------------------------------------------------ #
-    # Request body reading
-    # ------------------------------------------------------------------ #
-
-    def _read_request_body(self) -> bytes:
-        te = (self.headers.get("Transfer-Encoding") or "").lower()
-        if "chunked" in te:
-            return self._read_chunked_body()
-        raw_len = self.headers.get("Content-Length")
-        if not raw_len:
-            return b""
-        try:
-            length = max(0, int(raw_len))
-        except ValueError:
-            return b""
-        if length == 0:
-            return b""
-        return self.rfile.read(length)
-
-    def _read_chunked_body(self) -> bytes:
-        chunks: list[bytes] = []
-        while True:
-            size_line = self.rfile.readline()
-            if not size_line:
-                break
-            size_str = size_line.split(b";", 1)[0].strip()
-            if not size_str:
-                continue
-            try:
-                size = int(size_str, 16)
-            except ValueError:
-                break
-            if size <= 0:
-                # Consume trailing headers + final CRLF
-                while True:
-                    trailer = self.rfile.readline()
-                    if not trailer or trailer in (b"\r\n", b"\n"):
-                        break
-                break
-            chunks.append(self.rfile.read(size))
-            self.rfile.readline()  # trailing CRLF after chunk
-        return b"".join(chunks)
-
-    # ------------------------------------------------------------------ #
-    # Built-in responses
-    # ------------------------------------------------------------------ #
-
-    def _send_json(
-        self,
-        status: int,
-        payload: Mapping[str, Any],
-        extra_headers: Mapping[str, str] | None = None,
-    ) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
-                self.wfile.flush()
-        except _CLIENT_DISCONNECT_ERRORS:
-            return
-
-    # ------------------------------------------------------------------ #
-    # Main request dispatch
-    # ------------------------------------------------------------------ #
-
-    def _handle_request(self) -> None:
-        proxy = self.server.proxy
-        breaker = proxy.breaker
-        config = proxy.config
-        method = self.command.upper()
-        path = _clean_path(self.path)
-        norm_path = path.rstrip("/") or "/"
-
-        # 1. Built-in control endpoints
-        if method in ("GET", "HEAD") and norm_path == "/_fusetap/health":
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "session_id": breaker.session_id,
-                    "tripped": breaker.tripped,
-                },
-            )
-            return
-
-        if method in ("GET", "HEAD") and norm_path == "/_fusetap/status":
-            self._send_json(200, breaker.status())
-            return
-
-        # 2. Read request body & classify
-        try:
-            raw_body = self._read_request_body()
-        except _CLIENT_DISCONNECT_ERRORS:
-            return
-
-        req_headers_items = list(self.headers.items())
-        req_headers_map = {k: v for k, v in req_headers_items}
-        is_llm = _is_llm_endpoint(method, path)
-
-        req_json: dict[str, Any] | None = None
-        model = ""
-        is_stream = False
-        fingerprint = ""
-        req_error_sig = ""
-        forward_body = raw_body
-        body_rewritten = False
-
-        if is_llm and raw_body:
-            decoded_req = _decompress_body(
-                raw_body, self.headers.get("Content-Encoding", "")
-            )
-            parsed = _try_parse_json(decoded_req)
-            if isinstance(parsed, dict):
-                req_json = parsed
-                model = str(req_json.get("model") or "")
-                is_stream = bool(req_json.get("stream", False))
-                req_error_sig = _extract_request_error_signature(req_json)
-                fingerprint = compute_request_fingerprint(model, req_json)
-
-        provider = _detect_provider(path, req_headers_map, model=model)
-
-        # Optional stream_options injection for OpenAI /v1/chat/completions
-        if (
-            is_llm
-            and is_stream
-            and config.inject_stream_usage
-            and provider is Provider.OPENAI
-            and norm_path in _OPENAI_CHAT_PATHS
-            and isinstance(req_json, dict)
-        ):
-            stream_opts = req_json.get("stream_options")
-            if stream_opts is None:
-                req_json["stream_options"] = {"include_usage": True}
-                forward_body = json.dumps(req_json, ensure_ascii=False).encode("utf-8")
-                body_rewritten = True
-            elif isinstance(stream_opts, dict) and "include_usage" not in stream_opts:
-                stream_opts["include_usage"] = True
-                forward_body = json.dumps(req_json, ensure_ascii=False).encode("utf-8")
-                body_rewritten = True
-
-        # 3. Pre-request circuit breaker check
-        if is_llm:
-            estimated = breaker.estimate_next_cost(model)
-            decision = breaker.check_before_request(
-                fingerprint=fingerprint,
-                tool_calls=None,
-                error_signature=req_error_sig or None,
-                estimated_cost=estimated,
-            )
-            if not decision.allowed:
-                blocked_ev = breaker.record_blocked(
-                    provider=provider,
-                    model=model,
-                    endpoint=path,
-                    decision=decision,
-                    streaming=is_stream,
-                    request_fingerprint=fingerprint,
-                    error_signature=req_error_sig or None,
-                    source="proxy",
-                )
-                reason_str = (
-                    decision.reason.value
-                    if isinstance(decision.reason, FuseReason)
-                    else str(decision.reason or "")
-                )
-                self._send_json(
-                    429,
-                    breaker.build_429_response(),
-                    extra_headers={
-                        "X-FuseTap-Tripped": "true",
-                        "X-FuseTap-Reason": reason_str,
-                    },
-                )
-                proxy._emit_blocked_line(blocked_ev, decision)
-                return
-
-        # 4. Build upstream connection & forward headers
-        upstream_url = _resolve_upstream(config, provider)
-        parsed_up = urllib.parse.urlsplit(upstream_url)
-        scheme = (parsed_up.scheme or "http").lower()
-        up_host = parsed_up.hostname
-        if not up_host or scheme not in ("http", "https"):
-            self._send_json(
-                502,
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "fusetap_upstream_error",
-                        "message": f"Invalid upstream URL: {upstream_url!r}",
-                    },
-                },
-            )
-            return
-
-        up_port = parsed_up.port or (443 if scheme == "https" else 80)
-        target_path = _join_upstream_path(parsed_up.path, self.path)
-
-        extra_hop = _parse_connection_tokens(req_headers_items)
-        fwd_headers: dict[str, str] = {}
-        for name, value in req_headers_items:
-            low = name.lower()
-            if low in HOP_BY_HOP_HEADERS or low in extra_hop:
-                continue
-            if low == "accept-encoding":
-                continue
-            if body_rewritten and low == "content-encoding":
-                continue
-            fwd_headers[name] = value
-
-        # Request uncompressed responses so JSON/SSE inspection is reliable, and
-        # ask upstream to close after this response (we use one connection per request).
-        fwd_headers["Accept-Encoding"] = "identity"
-        fwd_headers["Connection"] = "close"
-        has_body = len(forward_body) > 0 or method in ("POST", "PUT", "PATCH")
-        if has_body:
-            fwd_headers["Content-Length"] = str(len(forward_body))
-
-        start_mono = time.monotonic()
-        conn: http.client.HTTPConnection | None = None
-        try:
-            if scheme == "https":
-                conn = http.client.HTTPSConnection(
-                    up_host,
-                    up_port,
-                    timeout=config.timeout,
-                    context=ssl.create_default_context(),
-                )
-            else:
-                conn = http.client.HTTPConnection(
-                    up_host, up_port, timeout=config.timeout
-                )
-            conn.request(
-                method,
-                target_path,
-                body=forward_body if has_body else None,
-                headers=fwd_headers,
-            )
-            resp = conn.getresponse()
-        except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            proxy._emit_upstream_error_line(model or path, exc)
-            self._send_json(
-                502,
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "fusetap_upstream_error",
-                        "message": f"Upstream connection failed ({upstream_url}): {exc}",
-                    },
-                },
-            )
-            return
-
-        try:
-            resp_ct = resp.getheader("Content-Type") or ""
-            is_sse = "text/event-stream" in resp_ct.lower() or (
-                is_llm and is_stream and resp.status < 400 and not resp_ct
-            )
-
-            if is_sse:
-                self._relay_sse(
-                    resp=resp,
-                    is_llm=is_llm,
-                    provider=provider,
-                    model=model,
-                    endpoint=path,
-                    fingerprint=fingerprint,
-                    req_error_sig=req_error_sig,
-                    start_mono=start_mono,
-                )
-            else:
-                self._relay_buffered(
-                    resp=resp,
-                    is_llm=is_llm,
-                    provider=provider,
-                    model=model,
-                    endpoint=path,
-                    is_stream=is_stream,
-                    fingerprint=fingerprint,
-                    req_error_sig=req_error_sig,
-                    start_mono=start_mono,
-                )
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    # ------------------------------------------------------------------ #
-    # Response relaying
-    # ------------------------------------------------------------------ #
-
-    def _relay_buffered(
-        self,
-        *,
-        resp: http.client.HTTPResponse,
-        is_llm: bool,
-        provider: Provider,
-        model: str,
-        endpoint: str,
-        is_stream: bool,
-        fingerprint: str,
-        req_error_sig: str,
-        start_mono: float,
-    ) -> None:
-        raw_body = b"" if self.command == "HEAD" else resp.read()
-        resp_headers = resp.getheaders()
-        extra_hop = _parse_connection_tokens(resp_headers)
-
-        try:
-            self.send_response(resp.status, resp.reason)
-            for name, value in resp_headers:
-                low = name.lower()
-                if low in HOP_BY_HOP_HEADERS or low in extra_hop:
+def _meter(event, raw, encoding, sse, complete):
+    """Inspect a bounded copy independently of downstream framing."""
+    try:
+        data = _decode(raw, encoding)
+        final = True
+        if sse:
+            acc = _SSEAccumulator(event.provider, event.model)
+            for line in data.splitlines():
+                acc.feed_line(line)
+            event.tool_calls = acc.tool_calls()
+            event.model, event.usage = acc.model, acc.usage
+            event.error_signature = acc.error_signature or event.error_signature
+            final = acc.final_usage
+        else:
+            payload = json.loads(data)
+            for obj in payload if isinstance(payload, list) else [payload]:
+                if not isinstance(obj, dict):
                     continue
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(len(raw_body)))
-            self.end_headers()
-            if self.command != "HEAD" and raw_body:
-                self.wfile.write(raw_body)
-                self.wfile.flush()
-        except _CLIENT_DISCONNECT_ERRORS:
-            pass
-
-        if not is_llm:
-            return
-
-        latency_ms = (time.monotonic() - start_mono) * 1000.0
-        decoded = _decompress_body(raw_body, resp.getheader("Content-Encoding") or "")
-        resp_json = _try_parse_json(decoded)
-
-        final_model = model
-        usage = UsageRecord()
-        tool_calls: list[str] = []
-        error_sig = ""
-
-        if isinstance(resp_json, Mapping):
-            if resp_json.get("model"):
-                final_model = str(resp_json["model"])
-            elif isinstance(resp_json.get("response"), Mapping) and resp_json["response"].get("model"):
-                final_model = str(resp_json["response"]["model"])
-
-            if resp.status < 400:
-                usage = extract_usage(provider, resp_json)
-                tool_calls = _extract_response_tool_calls(provider, resp_json)
-            else:
-                error_sig = compute_error_signature(resp.status, resp_json)
-        elif resp.status >= 400:
-            snippet = decoded.decode("utf-8", errors="replace")[:500]
-            error_sig = compute_error_signature(resp.status, snippet or resp.reason)
-
-        if not error_sig and resp.status < 400:
-            error_sig = req_error_sig
-
-        event = RequestEvent(
-            timestamp=time.time(),
-            session_id=self.server.proxy.breaker.session_id,
-            source="proxy",
-            provider=provider,
-            model=final_model,
-            endpoint=endpoint,
-            status_code=resp.status,
-            streaming=is_stream,
-            latency_ms=latency_ms,
-            usage=usage,
-            request_fingerprint=fingerprint,
-            tool_calls=tool_calls,
-            error_signature=error_sig or None,
-        )
-        decision = self.server.proxy.breaker.record_event(event)
-        self.server.proxy._emit_event_line(event, decision)
-
-    def _relay_sse(
-        self,
-        *,
-        resp: http.client.HTTPResponse,
-        is_llm: bool,
-        provider: Provider,
-        model: str,
-        endpoint: str,
-        fingerprint: str,
-        req_error_sig: str,
-        start_mono: float,
-    ) -> None:
-        resp_headers = resp.getheaders()
-        extra_hop = _parse_connection_tokens(resp_headers)
-        content_encoding = (resp.getheader("Content-Encoding") or "").lower()
-        decompressor = (
-            zlib.decompressobj(16 + zlib.MAX_WBITS)
-            if "gzip" in content_encoding
-            else None
-        )
-
-        # Immediately send response status + headers before reading any stream body.
-        self.close_connection = True
-        has_ct = False
-        has_cc = False
-        client_alive = True
-        try:
-            self.send_response(resp.status, resp.reason)
-            for name, value in resp_headers:
-                low = name.lower()
-                if low in HOP_BY_HOP_HEADERS or low in extra_hop:
-                    continue
-                if low == "content-type":
-                    has_ct = True
-                elif low == "cache-control":
-                    has_cc = True
-                self.send_header(name, value)
-            if not has_ct:
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            if not has_cc:
-                self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.flush()
-        except _CLIENT_DISCONNECT_ERRORS:
-            client_alive = False
-
-        acc = _SSEAccumulator(provider=provider, initial_model=model) if is_llm else None
-        pending_decomp = b""
-
-        try:
-            while True:
-                if decompressor is not None:
-                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
-                    if not chunk:
-                        break
-                    if client_alive:
-                        try:
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                        except _CLIENT_DISCONNECT_ERRORS:
-                            client_alive = False
-                            break
-                    if acc is not None:
-                        try:
-                            pending_decomp += decompressor.decompress(chunk)
-                        except zlib.error:
-                            pending_decomp = b""
-                        while b"\n" in pending_decomp:
-                            line_bytes, pending_decomp = pending_decomp.split(b"\n", 1)
-                            acc.feed_line(line_bytes + b"\n")
-                else:
-                    line = resp.readline()
-                    if not line:
-                        break
-                    if client_alive:
-                        try:
-                            self.wfile.write(line)
-                            self.wfile.flush()
-                        except _CLIENT_DISCONNECT_ERRORS:
-                            client_alive = False
-                            break
-                    if acc is not None:
-                        acc.feed_line(line)
-        except (OSError, http.client.HTTPException):
-            pass
-
-        if acc is not None and pending_decomp:
-            acc.feed_line(pending_decomp)
-
-        if not is_llm or acc is None:
-            return
-
-        latency_ms = (time.monotonic() - start_mono) * 1000.0
-        tool_calls = acc.tool_calls()
-        error_sig = acc.error_signature
-        if not error_sig and resp.status >= 400:
-            error_sig = compute_error_signature(resp.status, resp.reason)
-        if not error_sig and resp.status < 400:
-            error_sig = req_error_sig
-
-        event = RequestEvent(
-            timestamp=time.time(),
-            session_id=self.server.proxy.breaker.session_id,
-            source="proxy",
-            provider=provider,
-            model=acc.model or model,
-            endpoint=endpoint,
-            status_code=resp.status,
-            streaming=True,
-            latency_ms=latency_ms,
-            usage=acc.usage,
-            request_fingerprint=fingerprint,
-            tool_calls=tool_calls,
-            error_signature=error_sig or None,
-        )
-        decision = self.server.proxy.breaker.record_event(event)
-        self.server.proxy._emit_event_line(event, decision)
+                event.model = str(obj.get("model") or event.model)
+                event.usage = event.usage.merge_max(extract_usage(event.provider, obj))
+                event.tool_calls.extend(_extract_response_tool_calls(event.provider, obj))
+                if event.status_code >= 400:
+                    event.error_signature = compute_error_signature(event.status_code, obj)
+        if not event.usage.is_empty:
+            event.metering_status = "COMPLETE" if final and complete else "PARTIAL"
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError, zlib.error):
+        event.termination = "unreadable_usage"
 
 
-# --------------------------------------------------------------------------- #
-# Public server wrapper & runner
-# --------------------------------------------------------------------------- #
+class PrefixMonitor:
+    """Only the diagnostic label survives this proxy process."""
+    def __init__(self):
+        self.history = {}
+
+    def observe(self, event, body):
+        group = (event.provider, event.model)
+        key = (*group, event.agent_key)
+        messages = body.get("messages") or body.get("contents") or body.get("input") or []
+        first = messages[:1] if isinstance(messages, list) else str(messages)[:256]
+        system = body.get("system") or body.get("instructions") or body.get("systemInstruction")
+        if not system and first and isinstance(first[0], dict) and first[0].get("role") == "system":
+            system = first
+        hashes = [short_hash(stable_json(v)) for v in (system, body.get("tools"), first)]
+        ttl = 3600 if '"ttl":"1h"' in stable_json(system) else 300
+        old = self.history.get(key)
+        now = time.time()
+        read = event.usage.cache_read_tokens
+        cause = ""
+        if old and read < old[2]:
+            for i, label in enumerate(("system_prompt_mutated", "tools_mutated", "prefix_mutated")):
+                if old[0][i] != hashes[i]:
+                    cause = label
+                    break
+            if not cause and now - old[1] >= old[3]:
+                cause = "ttl_expired"
+        elif not old and not read and any(k[:2] == group and v[2] for k, v in self.history.items()):
+            cause = "new_subagent_cold_start"
+        self.history[key] = hashes, now, read, ttl
+        return cause
+
+
+def _end_to_end(headers):
+    skip = HOP_BY_HOP_HEADERS | _parse_connection_tokens(headers) | {"x-fusetap-agent"}
+    return [(k, v) for k, v in headers if k.lower() not in skip]
 
 
 class FuseTapProxyServer:
-    """Thread-safe local reverse proxy server bound to a :class:`CircuitBreaker`."""
-
-    def __init__(
-        self,
-        proxy_config: ProxyConfig,
-        breaker: CircuitBreaker,
-        *,
-        status_stream: TextIO | None = None,
-    ) -> None:
-        self.config: ProxyConfig = proxy_config
-        self.proxy_config: ProxyConfig = proxy_config
-        self.breaker: CircuitBreaker = breaker
-        self.status_stream: TextIO = sys.stderr if status_stream is None else status_stream
-
-        self._status_lock = threading.Lock()
-        self._lifecycle_lock = threading.Lock()
-        self._turn_counter = 0
-        self._thread: threading.Thread | None = None
-        self._serving = False
-        self._closed = False
-
-        self._httpd = _FuseTapHTTPServer(
-            (proxy_config.host, proxy_config.port),
-            _ProxyRequestHandler,
-            proxy=self,
-        )
+    def __init__(self, config, breaker, status_stream=None):
+        self.config, self.breaker = config, breaker
+        self.output = status_stream or sys.stderr
+        self.protected = 0
+        self.monitor = PrefixMonitor()
+        self.tasks = set()
+        self.thread = None
 
     @property
-    def server_address(self) -> tuple[str, int]:
-        """Bound ``(host, port)`` tuple (reflects ephemeral port when ``port=0``)."""
-        addr = self._httpd.server_address
-        return (str(addr[0]), int(addr[1]))
-
-    @property
-    def url(self) -> str:
-        """Listening base URL (``http://host:port``)."""
+    def url(self):
         host, port = self.server_address
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
         return f"http://{host}:{port}"
 
-    def _serve_loop(self) -> None:
+    def start(self):
+        if self.thread:
+            return
+        import httpx
+        import h11
+        self.httpx, self.h11 = httpx, h11
+        self.ready = threading.Event()
+        self.failure = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        self.ready.wait()
+        if self.failure:
+            raise self.failure
+
+    def _run(self):
         try:
-            self._httpd.serve_forever(poll_interval=0.1)
+            asyncio.run(self._serve())
+        except Exception as exc:
+            self.failure = exc
         finally:
-            with self._lifecycle_lock:
-                self._serving = False
+            self.ready.set()
 
-    def start(self) -> None:
-        """Start serving in a background daemon thread (idempotent)."""
-        with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("FuseTapProxyServer has been stopped")
-            if self._thread is not None and self._thread.is_alive():
-                return
-            self._serving = True
-            self._thread = threading.Thread(
-                target=self._serve_loop,
-                name=f"fusetap-proxy-{self.server_address[1]}",
-                daemon=True,
-            )
-            self._thread.start()
+    async def _serve(self):
+        self.loop = asyncio.get_running_loop()
+        self.shutdown = asyncio.Event()
+        cfg = self.config
+        timeout = self.httpx.Timeout(cfg.timeout, connect=min(10, cfg.timeout), pool=5)
+        async with self.httpx.AsyncClient(timeout=timeout) as self.client:
+            server = await asyncio.start_server(self._accept, cfg.host, cfg.port,
+                                                backlog=128, start_serving=False)
+            async with server:
+                self.server_address = server.sockets[0].getsockname()[:2]
+                with active_owner(self.breaker, self.server_address[1]) as self.token:
+                    await server.start_serving()
+                    self.ready.set()
+                    await self.shutdown.wait()
+                    server.close()
+                    if self.tasks:
+                        _, pending = await asyncio.wait(self.tasks, timeout=3)
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
 
-    def serve_forever(self) -> None:
-        """Serve requests in the current thread until :meth:`stop` or interrupt."""
-        with self._lifecycle_lock:
-            if self._closed:
-                raise RuntimeError("FuseTapProxyServer has been stopped")
-            self._serving = True
-        self._serve_loop()
+    def stop(self):
+        if self.thread:
+            if self.thread.is_alive():
+                self.loop.call_soon_threadsafe(self.shutdown.set)
+            self.thread.join()
+            self.thread = None
 
-    def stop(self) -> None:
-        """Gracefully shut down the HTTP server and release its socket."""
-        with self._lifecycle_lock:
-            if self._closed:
-                return
-            self._closed = True
-            thread = self._thread
-            was_serving = self._serving
+    def serve_forever(self):
+        self.start()
+        while self.thread.is_alive():
+            self.thread.join(.25)
 
-        if was_serving and threading.current_thread() is not thread:
-            try:
-                self._httpd.shutdown()
-            except Exception:
-                pass
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=5.0)
-        try:
-            self._httpd.server_close()
-        except Exception:
-            pass
-
-    def __enter__(self) -> "FuseTapProxyServer":
+    def __enter__(self):
         self.start()
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, *args):
         self.stop()
 
-    # ------------------------------------------------------------------ #
-    # Live terminal status output
-    # ------------------------------------------------------------------ #
+    def log(self, line):
+        print(line, file=self.output, flush=True)
 
-    def _write_status(self, line: str) -> None:
-        with self._status_lock:
-            try:
-                self.status_stream.write(line + "\n")
-                self.status_stream.flush()
-            except Exception:
-                pass
+    async def _accept(self, reader, writer):
+        task = asyncio.current_task()
+        if len(self.tasks) >= 128:
+            writer.close()
+            return
+        self.tasks.add(task)
+        h = self.h11
+        conn = h.Connection(h.SERVER)
+        try:
+            async with asyncio.timeout(30):
+                body = bytearray()
+                while True:
+                    part = conn.next_event()
+                    if part is h.NEED_DATA:
+                        conn.receive_data(await reader.read(65536))
+                    elif isinstance(part, h.ConnectionClosed):
+                        return
+                    elif isinstance(part, h.Request):
+                        request = part
+                        if conn.they_are_waiting_for_100_continue:
+                            writer.write(conn.send(h.InformationalResponse(status_code=100, headers=[])))
+                    elif isinstance(part, h.Data):
+                        body.extend(part.data)
+                        if len(body) > MAX_BODY:
+                            return self._json(writer, conn, 413, {})
+                    elif isinstance(part, h.EndOfMessage):
+                        break
+            await self._dispatch(request, bytes(body), writer, conn)
+        except (h.RemoteProtocolError, ValueError, TimeoutError, zlib.error, RecursionError):
+            if conn.our_state is h.SEND_RESPONSE:
+                self._json(writer, conn, 400, {"error": "invalid request"})
+        except (OSError, h.LocalProtocolError):
+            pass
+        finally:
+            writer.close()
+            self.tasks.discard(task)
 
-    @staticmethod
-    def _now_hms() -> str:
-        return datetime.datetime.now().strftime("%H:%M:%S")
+    def _json(self, writer, conn, code, obj, headers=()):
+        h = self.h11
+        data = json.dumps(obj).encode()
+        fields = [("Content-Type", "application/json"), ("Content-Length", str(len(data))),
+                  ("Connection", "close"), *headers]
+        writer.write(conn.send(h.Response(status_code=code, headers=fields)))
+        writer.write(conn.send(h.Data(data=data)))
+        writer.write(conn.send(h.EndOfMessage()))
 
-    def _emit_event_line(
-        self, event: RequestEvent, decision: BreakerDecision
-    ) -> None:
-        with self._status_lock:
-            self._turn_counter += 1
-            turn = self._turn_counter
+    def _control(self, method, path, headers, raw, writer, conn):
+        br = self.breaker
+        if path == "/_fusetap/health":
+            return self._json(writer, conn, 200, dict(ok=True, session_id=br.session_id, tripped=br.tripped))
+        auth = headers.get("authorization", "")
+        if writer.get_extra_info("peername")[0] != "127.0.0.1" or not secrets.compare_digest(
+                auth.encode(), ("Bearer " + self.token).encode()):
+            return self._json(writer, conn, 403, {})
+        if method == "POST" and path == "/_fusetap/reset":
+            br.reset()
+            self.monitor = PrefixMonitor()
+        elif method == "POST" and path == "/_fusetap/config":
+            obj = json.loads(raw)
+            value = obj.get("max_cost") if isinstance(obj, dict) else None
+            if type(value) not in (float, int) or not 0 < value < math.inf:
+                return self._json(writer, conn, 400, {})
+            br.config.max_cost = value
+        elif (method, path) != ("GET", "/_fusetap/status"):
+            return self._json(writer, conn, 404, {})
+        with br.transaction():
+            self._json(writer, conn, 200, br.status())
 
-        cfg = self.breaker.config
-        total = self.breaker.total_cost
-        delta = event.cost.total_cost
-        budget_part = (
-            f"${total:.4f}/${cfg.max_cost:.2f}"
-            if cfg.max_cost > 0
-            else f"${total:.4f}"
-        )
-        if event.usage.total_prompt_tokens > 0:
-            cache_part = f"cache {event.usage.cache_hit_ratio:.0%}"
-        else:
-            cache_part = "cache -"
+    async def _dispatch(self, request, raw, writer, conn):
+        method, target = request.method.decode(), request.target.decode()
+        if not target.startswith("/") or target.startswith("//"):
+            raise ValueError("origin form required")
+        path = urllib.parse.unquote(_clean_path(target)).rstrip("/")
+        if any(piece in (".", "..") for piece in path.split("/")) or "//" in path:
+            raise ValueError("ambiguous target")
+        items = [(k.decode(), v.decode("latin1")) for k, v in request.headers]
+        headers = dict(items)
+        if path.startswith("/_fusetap/"):
+            return self._control(method, path, headers, raw, writer, conn)
+        br = self.breaker
+        provider = _detect_provider(path, headers)
+        base = _resolve_upstream(self.config, provider)
+        base = base.rstrip("/")
+        if base.endswith("/v1") and target.startswith("/v1/"):
+            base = base[:-3]
+        url = base + target
+        event = None
+        body = {}
+        if _is_llm_endpoint(method, path):
+            data = _decode(raw, headers.get("content-encoding", ""))
+            body = json.loads(data)
+            if not isinstance(body, dict):
+                raise ValueError("object required")
+            model = str(body.get("model") or "")
+            if provider == Provider.GOOGLE:
+                model = path.rsplit("/", 1)[1].split(":")[0]
+            stream = bool(body.get("stream")) or path.endswith(":streamGenerateContent")
+            if stream and self.config.inject_stream_usage and path in _OPENAI_CHAT_PATHS:
+                opts = body.setdefault("stream_options", {})
+                if isinstance(opts, dict) and "include_usage" not in opts:
+                    opts["include_usage"] = True
+                    raw = json.dumps(body).encode()
+                    items = [(k, v) for k, v in items if k != "content-encoding"]
+            fp = compute_request_fingerprint(model, body)
+            err = _extract_request_error_signature(body)
+            if not isinstance(body.get("generationConfig", {}), dict):
+                raise ValueError("invalid generation config")
+            limit = (body.get("max_output_tokens") or body.get("max_tokens")
+                     or body.get("max_completion_tokens") or
+                     (body.get("generationConfig") or {}).get("maxOutputTokens") or 512)
+            if type(limit) is not int or not 0 < limit <= 10**9:
+                raise ValueError("invalid token limit")
+            estimate = br.estimate_next_cost(model) or br.engine.estimate_cost(model, len(data)//3+1, limit)
+            key = uuid.uuid4().hex
+            self.protected += 1
+            agent = short_hash(headers.get("x-fusetap-agent", ""))
+            decision = br.reserve(key, estimate, fingerprint=fp, error_signature=err)
+            if not decision.allowed:
+                br.record_blocked(provider, model, path, decision, stream, fp)
+                response = br.build_429_response()
+                reason = decision.reason.value
+                if not decision.tripped:
+                    response["error"].update(reason=reason, message=decision.message,
+                                             suggested_actions=["Reduce request size or increase budget."])
+                return self._json(writer, conn, 429, response, [
+                    ("x-should-retry", "false"), ("x-fusetap-reason", reason),
+                    ("x-fusetap-tripped", str(decision.tripped).lower())])
+            event = RequestEvent(request_id=key, provider=provider, model=model, endpoint=path,
+                                 request_fingerprint=fp, streaming=stream, error_signature=err,
+                                 status_code=502, metering_status="MISSING",
+                                 agent_key=provider.value + ":" + agent + ":")
+        await self._relay(method, url, items, raw, event, body, writer, conn)
 
-        tags: list[str] = []
-        if event.status_code >= 400:
-            tags.append(f"HTTP {event.status_code}")
-        alert_kinds = {a.kind for a in event.alerts}
-        if ALERT_CACHE_AVALANCHE in alert_kinds:
-            tags.append("AVALANCHE")
-        if ALERT_LOOP_DETECTED in alert_kinds:
-            tags.append("LOOP")
-        if ALERT_BUDGET_WARNING in alert_kinds:
-            tags.append("BUDGET_WARN")
-        if ALERT_FUSE_TRIPPED in alert_kinds or decision.tripped:
-            reason_val = (
-                decision.reason.value
-                if isinstance(decision.reason, FuseReason)
-                else str(decision.reason or "")
-            )
-            prefix = "WARN_ONLY" if cfg.warn_only else "TRIPPED"
-            tags.append(f"{prefix}:{reason_val}" if reason_val else prefix)
-
-        status_str = " ".join(f"[{t}]" for t in tags) if tags else "OK"
-        model_label = event.model or event.provider.value
-        mode = "sse" if event.streaming else "json"
-        line = (
-            f"[{self._now_hms()}] #{turn} {model_label} ({mode}) | "
-            f"+${delta:.4f} (total {budget_part}) | {cache_part} | "
-            f"{event.latency_ms:.0f}ms | {status_str}"
-        )
-        self._write_status(line)
-
-    def _emit_blocked_line(
-        self, event: RequestEvent, decision: BreakerDecision
-    ) -> None:
-        st = self.breaker.state
-        reason_val = (
-            decision.reason.value
-            if isinstance(decision.reason, FuseReason)
-            else str(decision.reason or st.reason or "circuit_open")
-        )
-        model_label = event.model or event.provider.value
-        line = (
-            f"[{self._now_hms()}] [BLOCKED] {model_label} | reason={reason_val} | "
-            f"total ${st.total_cost_usd:.4f} | "
-            f"stop-loss +${event.estimated_saved_usd:.4f} "
-            f"(cum ${st.estimated_stop_loss_usd:.4f}, #{st.blocked_count})"
-        )
-        self._write_status(line)
-
-    def _emit_upstream_error_line(self, target: str, exc: Exception) -> None:
-        line = f"[{self._now_hms()}] [502 UPSTREAM ERROR] {target} | {exc}"
-        self._write_status(line)
+    async def _relay(self, method, url, items, raw, event, body, writer, conn):
+        h = self.h11
+        start = time.monotonic()
+        copy = bytearray()
+        complete = started = overflow = sse = False
+        encoding = ""
+        try:
+            async with self.client.stream(method, url, headers=_end_to_end(items), content=raw) as response:
+                if event:
+                    event.status_code = response.status_code
+                sse = "text/event-stream" in response.headers.get("content-type", "")
+                encoding = response.headers.get("content-encoding", "")
+                fields = _end_to_end(response.headers.multi_items()) + [("connection", "close")]
+                writer.write(conn.send(h.Response(status_code=response.status_code, headers=fields)))
+                started = True
+                async for chunk in response.aiter_raw():
+                    if event and not overflow:
+                        overflow = len(copy) + len(chunk) > MAX_BODY
+                        if not overflow:
+                            copy.extend(chunk)
+                    writer.write(conn.send(h.Data(data=chunk)))
+                    await writer.drain()
+                complete = True
+        except (self.httpx.HTTPError, OSError, h.LocalProtocolError):
+            if not started:
+                self._json(writer, conn, 502, {"error": {"type": "fusetap_upstream_error"}})
+        finally:
+            if event:
+                event.latency_ms = (time.monotonic() - start) * 1000
+                event.termination = "finished" if complete else "interrupted"
+                if not overflow:
+                    _meter(event, copy, encoding, sse, complete)
+                cause = ""
+                if event.metering_status == "COMPLETE":
+                    cause = self.monitor.observe(event, body)
+                br = self.breaker
+                with br.transaction():
+                    if cause:
+                        br.state.cache_cause = f"[CAUSE: {cause}]"
+                    br.record_event(event)
+                label = " METERING DEGRADED" if br.state.unsettled_risk_usd else ""
+                self.log(f"{br.state.capability}{label} {event.status_code} {event.model} "
+                         f"Confirmed ${br.total_cost:.6f} {br.state.cache_cause}")
+        if complete:
+            writer.write(conn.send(h.EndOfMessage()))
+            await writer.drain()
 
 
-def _format_startup_banner(server: FuseTapProxyServer) -> str:
-    cfg = server.config
-    bcfg = server.breaker.config
-    limits: list[str] = []
-    if bcfg.max_cost > 0:
-        limits.append(f"max_cost=${bcfg.max_cost:.2f}")
-    if bcfg.max_rate_per_min > 0:
-        limits.append(f"max_rate=${bcfg.max_rate_per_min:.2f}/min")
-    if bcfg.max_loop > 0:
-        limits.append(f"max_loop={bcfg.max_loop}")
-    if bcfg.warn_only:
-        limits.append("mode=warn-only")
-    limits_str = ", ".join(limits) if limits else "disabled"
-
-    if cfg.upstream:
-        upstream_str = f"all -> {cfg.upstream}"
-    else:
-        upstream_str = (
-            f"anthropic -> {cfg.anthropic_upstream} | openai -> {cfg.openai_upstream}"
-        )
-
-    return "\n".join(
-        [
-            "FuseTap proxy listening",
-            f"  URL:       {server.url}",
-            f"  Session:   {server.breaker.session_id}",
-            f"  Limits:    {limits_str}",
-            f"  Upstreams: {upstream_str}",
-            "  Press Ctrl+C to stop.",
-        ]
-    )
-
-
-def run_proxy(
-    proxy_config: ProxyConfig,
-    breaker: CircuitBreaker,
-    *,
-    status_stream: TextIO | None = None,
-) -> int:
-    """Start the proxy with a startup banner and run until ``KeyboardInterrupt``."""
-    server = FuseTapProxyServer(
-        proxy_config, breaker, status_stream=status_stream
-    )
-    server._write_status(_format_startup_banner(server))
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.stop()
-        st = breaker.state
-        server._write_status(
-            f"[{server._now_hms()}] FuseTap proxy stopped | "
-            f"session={breaker.session_id} | total=${st.total_cost_usd:.4f} | "
-            f"blocked={st.blocked_count} | stop-loss=${st.estimated_stop_loss_usd:.4f}"
-        )
+def run_proxy(proxy_config, breaker, *, status_stream=None):
+    with FuseTapProxyServer(proxy_config, breaker, status_stream) as server:
+        degraded = " METERING DEGRADED" if breaker.state.unsettled_risk_usd else ""
+        server.log(f"FuseTap {breaker.state.capability}{degraded} {server.url} session={breaker.session_id}")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
     return 0
-
-
-__all__ = [
-    "HOP_BY_HOP_HEADERS",
-    "ProxyConfig",
-    "FuseTapProxyServer",
-    "run_proxy",
-]

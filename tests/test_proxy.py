@@ -819,7 +819,11 @@ class TestFuseTapProxyServer:
             assert st_h == 200
             assert health == {"ok": True, "session_id": "ctrl-proxy", "tripped": False}
 
-            st_s, _, status_data = _http_json(proxy.url, "GET", "/_fusetap/status")
+            assert _http_json(proxy.url, "GET", "/_fusetap/status")[0] == 403
+            st_s, _, status_data = _http_json(
+                proxy.url, "GET", "/_fusetap/status",
+                headers={"Authorization": "Bearer " + proxy.token},
+            )
             assert st_s == 200
             assert status_data["session_id"] == "ctrl-proxy"
             assert "state" in status_data and "config" in status_data

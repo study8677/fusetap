@@ -235,7 +235,8 @@ def _cmd_reset(args: argparse.Namespace) -> int:
     if err:
         print(err, file=sys.stderr)
         return 1
-    state = reset_fuse_state(sid, base_dir=args.home)
+    from .control import reset_session
+    state = reset_session(sid, args.home)
     print(
         f"Fuse reset for session '{state.session_id}' "
         f"(status: ARMED, resets: {state.reset_count}, total spend: ${state.total_cost_usd:.4f})."

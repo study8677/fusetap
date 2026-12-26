@@ -21,7 +21,7 @@ classifiers = [
     "Environment :: Console",
     "Topic :: Software Development :: Libraries",
 ]
-dependencies = []
+dependencies = ["httpx>=0.27,<1", "h11>=0.16,<1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
