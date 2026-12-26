@@ -131,6 +131,7 @@ class UsageRecord:
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
+    cache_write_1h_tokens: int = 0
     reasoning_tokens: int = 0
 
     @property
@@ -161,6 +162,7 @@ class UsageRecord:
             output_tokens=self.output_tokens + other.output_tokens,
             cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
             cache_creation_tokens=self.cache_creation_tokens + other.cache_creation_tokens,
+            cache_write_1h_tokens=self.cache_write_1h_tokens + other.cache_write_1h_tokens,
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
         )
 
@@ -172,6 +174,7 @@ class UsageRecord:
             output_tokens=max(self.output_tokens, other.output_tokens),
             cache_read_tokens=max(self.cache_read_tokens, other.cache_read_tokens),
             cache_creation_tokens=max(self.cache_creation_tokens, other.cache_creation_tokens),
+            cache_write_1h_tokens=max(self.cache_write_1h_tokens, other.cache_write_1h_tokens),
             reasoning_tokens=max(self.reasoning_tokens, other.reasoning_tokens),
         )
 
@@ -181,6 +184,7 @@ class UsageRecord:
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "cache_creation_tokens": self.cache_creation_tokens,
+            "cache_write_1h_tokens": self.cache_write_1h_tokens,
             "reasoning_tokens": self.reasoning_tokens,
         }
 
@@ -192,6 +196,7 @@ class UsageRecord:
             output_tokens=_as_int(data.get("output_tokens")),
             cache_read_tokens=_as_int(data.get("cache_read_tokens")),
             cache_creation_tokens=_as_int(data.get("cache_creation_tokens")),
+            cache_write_1h_tokens=_as_int(data.get("cache_write_1h_tokens")),
             reasoning_tokens=_as_int(data.get("reasoning_tokens")),
         )
 
@@ -229,6 +234,7 @@ def extract_usage_from_anthropic(data: Mapping[str, Any] | None) -> UsageRecord:
         output_tokens=_as_int(u.get("output_tokens")),
         cache_read_tokens=_as_int(u.get("cache_read_input_tokens")),
         cache_creation_tokens=cache_creation,
+        cache_write_1h_tokens=_as_int(_get(u, "cache_creation", "ephemeral_1h_input_tokens")),
         reasoning_tokens=0,
     )
 

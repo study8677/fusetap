@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -109,6 +110,7 @@ BUILTIN_PRICING: dict[str, ModelPricing] = {
     "gpt-4.1-nano": _p(0.10, 0.40, 0.025, 0.10),
     "gpt-4o": _p(2.50, 10.00, 1.25, 2.50),
     "gpt-4o-mini": _p(0.15, 0.60, 0.075, 0.15),
+    "o1-mini": _p(1.10, 4.40, 0.55, 1.10),
     "o1": _p(15.00, 60.00, 7.50, 15.00),
     "o3": _p(2.00, 8.00, 0.50, 2.00),
     "o3-pro": _p(20.00, 80.00, 20.00, 20.00),
@@ -322,6 +324,13 @@ class PricingEngine:
 
     # ------------------------------------------------------------------ #
 
+        for rate in [self.default, *self.table.values()]:
+            mult = rate.multiplier if rate.multiplier is not None else self.multiplier
+            if not math.isfinite(mult) or mult <= 0:
+                raise ValueError("pricing multiplier must be finite and positive")
+            if any(not math.isfinite(v) or v < 0 for v in rate.to_dict().values()):
+                raise ValueError("invalid price")
+
     def apply_overrides(self, data: Mapping[str, Any]) -> None:
         """Merge an override dict (see module docstring) into this engine."""
         if not isinstance(data, Mapping):
@@ -361,15 +370,21 @@ class PricingEngine:
         name = normalize_model_name(model)
         if name in self.table:
             return name, self.table[name], False
+        modifiers = {"mini", "nano", "flash", "pro", "lite"}
+        specs = modifiers.intersection(name.split("-"))
+
+        def compatible(key):
+            return specs == modifiers.intersection(key.split("-"))
+
         best: str | None = None
         for key in self.table:
-            if name.startswith(key) and name[len(key)] == "-":
+            if compatible(key) and name.startswith(key) and name[len(key)] == "-":
                 if best is None or len(key) > len(best):
                     best = key
         if best is not None:
             return best, self.table[best], False
         for keywords, key in _FAMILY_FALLBACKS:
-            if name and all(k in name for k in keywords) and key in self.table:
+            if compatible(key) and name and all(k in name for k in keywords) and key in self.table:
                 return key, self.table[key], True
         return "default", self.default, True
 
@@ -390,12 +405,14 @@ class PricingEngine:
         input_cost = usage.input_tokens * p.input * f
         output_cost = usage.output_tokens * p.output * f
         cache_read_cost = usage.cache_read_tokens * p.cache_read * f
-        cache_write_cost = usage.cache_creation_tokens * p.cache_write * f
+        long = min(usage.cache_write_1h_tokens, usage.cache_creation_tokens)
+        short = usage.cache_creation_tokens - long
+        cache_write_cost = (short * p.cache_write + long * 2 * p.input) * f
         total = input_cost + output_cost + cache_read_cost + cache_write_cost
         savings = (
             usage.cache_read_tokens * (p.input - p.cache_read)
-            - usage.cache_creation_tokens * (p.cache_write - p.input)
-        ) * f
+            + usage.cache_creation_tokens * p.input
+        ) * f - cache_write_cost
         return CostBreakdown(
             input_cost=input_cost,
             output_cost=output_cost,
