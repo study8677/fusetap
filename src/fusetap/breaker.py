@@ -284,12 +284,14 @@ class CircuitBreaker:
     def _observe_detectors(self, event: RequestEvent, ts: float) -> list[AlertEvent]:
         alerts: list[AlertEvent] = []
         loop_alert = self.loop_detector.observe(
-            event.request_fingerprint, event.tool_calls, event.error_signature, ts
+            event.request_fingerprint, event.tool_calls, event.error_signature, ts,
+            phase=("finish" if "post" in event.endpoint.lower() else "start")
+            if event.source == "hook" and event.usage.is_empty else ""
         )
         if loop_alert is not None:
             alerts.append(loop_alert)
         if not event.usage.is_empty and event.status_code < 400:
-            alerts.extend(self.cache_detector.observe(event.usage, event.model, ts, self.engine))
+            alerts.extend(self.cache_detector.observe(event.usage, event.model, ts, self.engine, event.agent_key))
         return alerts
 
     def _budget_warning(self, now: float) -> AlertEvent | None:
@@ -386,6 +388,9 @@ class CircuitBreaker:
                 if key in self._tx["settled"] or (
                         event.metering_status != "COMPLETE" and key in self._tx["unsettled"]):
                     return self._decision([])
+            if event.source in ("hook", "watch") and self.state.capability != "ENFORCING":
+                self.state.capability = ("TOOL-GATED" if event.source == "hook"
+                                         and not self.config.warn_only else "OBSERVING")
             if event.blocked:
                 self.state.blocked_count += 1
                 self.state.estimated_stop_loss_usd += max(0.0, event.estimated_saved_usd)

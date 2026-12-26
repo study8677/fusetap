@@ -185,7 +185,7 @@ _VOLATILE_TEXT_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"  # uuid
     r"|\b[0-9a-f]{16,}\b"  # long hex ids
     r"|\b(?:req|msg|call|toolu|chatcmpl|resp)_[A-Za-z0-9]+"  # api ids
-    r"|\d+(?:\.\d+)?",  # numbers / durations / line numbers
+    r"|\d+(?:\.\d+)?(?:ms|s)\b",  # durations only
     re.IGNORECASE,
 )
 
@@ -243,6 +243,7 @@ class LoopDetector:
 
     def __init__(self, max_loop: int = 3) -> None:
         self.max_loop = int(max_loop)
+        self._history = {d: [] for d in self.DIMENSIONS}
         self._last: dict[str, str] = {d: "" for d in self.DIMENSIONS}
         self._streak: dict[str, int] = {d: 0 for d in self.DIMENSIONS}
 
@@ -286,6 +287,13 @@ class LoopDetector:
             return None
         hits = [(streaks[d], d) for d in self.DIMENSIONS if streaks[d] >= t]
         if not hits:
+            for dim, history in self._history.items():
+                if (len(history) == 3 and all(history) and history[0] == history[2]
+                        and values[dim] == history[1] != history[0]):
+                    return AlertEvent(kind=ALERT_LOOP_DETECTED, severity=SEVERITY_WARNING,
+                                      message=f"Loop detected: alternating {dim} (A-B-A-B).",
+                                      timestamp=timestamp or time.time(),
+                                      details={"dimension": dim, "period": 2})
             return None
         count, dim = max(hits)
         label = self._LABELS[dim]
@@ -320,16 +328,23 @@ class LoopDetector:
         tool_calls: Any = None,
         error_signature: str | None = None,
         timestamp: float | None = None,
+        phase: str = "",
     ) -> AlertEvent | None:
         """Record one completed request; returns a loop alert if a streak hit the threshold."""
         values = self._values(fingerprint, tool_calls, error_signature)
         streaks = self._next(values)
-        self._streak = streaks
-        self._last = dict(values)
-        return self._alert(values, streaks, timestamp)
+        ignored = {"error"} if phase == "start" else (
+            {"tool_calls", "fingerprint"} if phase == "finish" else set())
+        alert = self._alert(values, streaks, timestamp)
+        for dim, value in values.items():
+            if dim not in ignored:
+                self._history[dim] = (self._history[dim] + [value])[-3:]
+                self._last[dim] = value
+                self._streak[dim] = streaks[dim]
+        return alert
 
     def reset(self) -> None:
-        """Forget all history."""
+        self._history = {d: [] for d in self.DIMENSIONS}
         self._last = {d: "" for d in self.DIMENSIONS}
         self._streak = {d: 0 for d in self.DIMENSIONS}
 
@@ -371,6 +386,7 @@ class CacheAvalancheDetector:
         self.min_tokens = int(min_tokens)
         self.rebuild_streak = int(rebuild_streak)
         self.rebuild_threshold = int(rebuild_threshold if rebuild_threshold is not None else min_tokens)
+        self._reads = {}
         self._prev_ratio: dict[str, float] = {}
         self._rebuilds: dict[str, int] = {}
 
@@ -401,13 +417,14 @@ class CacheAvalancheDetector:
         model: str | None = "",
         timestamp: float | None = None,
         engine: "PricingEngine | None" = None,
+        bucket: str = "",
     ) -> list[AlertEvent]:
         """Feed one completed request; returns 0-2 ``cache_avalanche`` alerts."""
         total = usage.total_prompt_tokens
         if total < max(1, self.min_tokens):
             return []
         ts = time.time() if timestamp is None else timestamp
-        key = self._key(model)
+        key = bucket + self._key(model)
         ratio = usage.cache_hit_ratio
         alerts: list[AlertEvent] = []
 
@@ -416,13 +433,16 @@ class CacheAvalancheDetector:
 
         # (a) hit-rate cliff
         prev = self._prev_ratio.get(key)
+        previous_reads = self._reads.get(key, 0)
+        self._reads[key] = usage.cache_read_tokens
         if (
             prev is not None
             and prev >= self.min_prev_ratio
             and prev > 0
+            and previous_reads > usage.cache_read_tokens
             and ratio <= prev * (1.0 - self.drop_ratio)
         ):
-            expected_read = int(round(prev * total))
+            expected_read = min(previous_reads, int(round(prev * total)))
             missed = max(0, expected_read - usage.cache_read_tokens)
             details: dict[str, Any] = {
                 "subtype": "hit_rate_drop",
@@ -503,6 +523,7 @@ class CacheAvalancheDetector:
         self._rebuilds.clear()
         if clear_history:
             self._prev_ratio.clear()
+            self._reads.clear()
 
 
 __all__ = [

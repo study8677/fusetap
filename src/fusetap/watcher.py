@@ -18,7 +18,7 @@ import json
 import os
 import re
 import sys
-import tempfile
+import hashlib
 import threading
 import time
 from dataclasses import dataclass, field
@@ -35,7 +35,7 @@ from .detector import (
 from .ledger import (
     get_sessions_dir,
     load_events,
-    sanitize_session_id,
+    summarize_session,
     summarize_events,
 )
 from .models import (
@@ -1142,7 +1142,13 @@ def scan_jsonl_file(
     file_path = Path(path).expanduser()
     if breaker is None:
         sid = session_id or _peek_file_session_id(file_path) or file_path.stem
-        breaker = CircuitBreaker(sanitize_session_id(sid), config=config, base_dir=base_dir)
+        breaker = CircuitBreaker(sid, config=config, base_dir=base_dir)
+
+    if persist:
+        pairs = _ingest(file_path, breaker, "watch")
+        for ev, decision in pairs:
+            _emit_status(status_stream, ev, decision, breaker)
+        return summarize_session(breaker.session_id, breaker.base_dir), [ev for ev, _ in pairs]
 
     parser = LogStreamParser(
         default_session_id=breaker.session_id,
@@ -1176,15 +1182,6 @@ def scan_jsonl_file(
 # --------------------------------------------------------------------------- #
 
 
-@dataclass
-class _FileCursor:
-    path: Path
-    parser: LogStreamParser
-    offset: int = 0
-    inode: int | None = None
-    partial: bytes = b""
-
-
 def _has_glob(pattern: str) -> bool:
     return any(ch in pattern for ch in _GLOB_CHARS)
 
@@ -1210,47 +1207,60 @@ def _discover_jsonl_files(raw_paths: Iterable[Path | str]) -> list[Path]:
     return list(found.keys())
 
 
-def _read_cursor_lines(cursor: _FileCursor, *, allow_incomplete: bool) -> list[str]:
-    """Read newly appended lines from ``cursor``, handling truncation and rotation."""
-    try:
-        st = cursor.path.stat()
-    except OSError:
-        return []
-
-    if cursor.inode is not None and (st.st_ino != cursor.inode or st.st_size < cursor.offset):
-        cursor.offset = 0
-        cursor.partial = b""
-        cursor.parser.reset()
-    cursor.inode = st.st_ino
-
-    if st.st_size == cursor.offset:
-        if allow_incomplete and cursor.partial:
-            line = cursor.partial.decode("utf-8", errors="replace")
-            cursor.partial = b""
-            return [line]
-        return []
-
-    try:
-        with open(cursor.path, "rb") as fh:
-            fh.seek(cursor.offset)
-            chunk = fh.read()
-            cursor.offset = fh.tell()
-    except OSError:
-        return []
-
-    if not chunk:
-        return []
-
-    buf = cursor.partial + chunk
-    parts = buf.split(b"\n")
-    if allow_incomplete:
-        cursor.partial = b""
-        raw_lines = parts
-    else:
-        cursor.partial = parts[-1]
-        raw_lines = parts[:-1]
-
-    return [b.decode("utf-8", errors="replace") for b in raw_lines if b]
+def _ingest(path, breaker, source, baseline=False, filter_session=False):
+    """Commit each complete line with its parser context and observation."""
+    pairs = []
+    path = Path(path).expanduser()
+    if not path.is_file() or path.resolve().is_relative_to(get_sessions_dir(breaker.base_dir).resolve()):
+        return pairs
+    with breaker.transaction() as state, path.open("rb") as log:
+        stat = os.fstat(log.fileno())
+        key = f"log:{stat.st_dev}:{stat.st_ino}"
+        cursor = state["cursors"].get(key, {})
+        if cursor.get("offset", 0) > stat.st_size:
+            cursor = {}
+        log.seek(cursor.get("offset", 0))
+        contexts = cursor.get("contexts", {})
+        sid = cursor.get("sid", breaker.session_id)
+        for line in log:
+            if not line.endswith(b"\n"):
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            sid = _extract_session_id(row, sid)
+            if filter_session and sid != breaker.session_id:
+                continue
+            parser = LogStreamParser(default_session_id=sid, source=source, engine=breaker.engine)
+            for name, value in contexts.get(sid, {}).items():
+                if name == "_prev_codex_total" and value:
+                    value = UsageRecord.from_dict(value)
+                elif name in ("provider", "_pending_provider"):
+                    value = Provider(value)
+                setattr(parser, name, value)
+            ev = parser.parse_line(line.decode("utf8", "replace"))
+            contexts[sid] = {k: v.to_dict() if isinstance(v, UsageRecord) else v
+                             for k, v in vars(parser).items() if k not in ("engine", "source")}
+            details = dict(source=key, cursor=dict(offset=log.tell(), sid=sid, contexts=contexts))
+            msg = row.get("message")
+            if ev and isinstance(msg, dict) and msg.get("id") and row.get("requestId"):
+                identity = json.dumps([sid, msg["id"], row["requestId"]])
+                logical = hashlib.sha256(identity.encode()).hexdigest()
+                old = state.get("logical", {}).get(logical, [])
+                if logical in state.get("logical", {}):
+                    ev.usage, ev.cost = UsageRecord(), CostBreakdown()
+                    ev.tool_calls = [t for t in ev.tool_calls if t not in old]
+                    if not ev.tool_calls:
+                        ev = None
+                details.update(logical=logical, blocks=old + (ev.tool_calls if ev else []))
+            if ev and not baseline:
+                pairs.append((ev, breaker.record_event(ev, **details)))
+            else:
+                breaker.commit("cursor", **details)
+    return pairs
 
 
 def watch_paths(
@@ -1261,6 +1271,7 @@ def watch_paths(
     base_dir: Path | None = None,
     follow: bool = False,
     poll_interval: float = 0.25,
+    from_end: bool = False,
     stop_event: threading.Event | None = None,
     status_stream: TextIO | None = None,
     on_event: Callable[[RequestEvent, BreakerDecision], Any] | None = None,
@@ -1272,188 +1283,41 @@ def watch_paths(
     ``KeyboardInterrupt`` is raised. Returns the final ``SessionSummary``.
     """
     path_list: list[Path | str] = [paths] if isinstance(paths, (str, Path)) else list(paths)
-    initial_files = _discover_jsonl_files(path_list)
-
-    if session_id:
-        resolved_sid = sanitize_session_id(session_id)
-    elif len(initial_files) == 1:
-        resolved_sid = sanitize_session_id(
-            _peek_file_session_id(initial_files[0]) or initial_files[0].stem
-        )
-    else:
-        resolved_sid = sanitize_session_id(f"watch-{int(time.time())}")
-
-    breaker = CircuitBreaker.from_ledger(resolved_sid, config=config, base_dir=base_dir)
-    all_events: list[RequestEvent] = load_events(resolved_sid, base_dir)
-    cursors: dict[Path, _FileCursor] = {}
-
-    def _ensure_cursors(files: list[Path]) -> None:
-        for fpath in files:
-            if fpath not in cursors:
-                cursors[fpath] = _FileCursor(
-                    path=fpath,
-                    parser=LogStreamParser(
-                        default_session_id=breaker.session_id,
-                        source="watch",
-                        engine=breaker.engine,
-                    ),
-                )
-
-    def _drain_all(*, allow_incomplete: bool) -> None:
-        files = _discover_jsonl_files(path_list)
-        _ensure_cursors(files)
-        for fpath in files:
-            cursor = cursors[fpath]
-            for line in _read_cursor_lines(cursor, allow_incomplete=allow_incomplete):
-                ev = cursor.parser.parse_line(line)
-                if ev is None:
-                    continue
-                decision = breaker.record_event(ev, persist=True)
-                all_events.append(ev)
-                _emit_status(status_stream, ev, decision, breaker)
-                if on_event is not None:
-                    on_event(ev, decision)
-
-    # Initial pass
-    _drain_all(allow_incomplete=not follow)
-
-    if not follow:
-        # Flush single-file partial-only logs if nothing was emitted
-        if not all_events:
-            for cursor in cursors.values():
-                tail_ev = cursor.parser.flush()
-                if tail_ev is not None:
-                    decision = breaker.record_event(tail_ev, persist=True)
-                    all_events.append(tail_ev)
-                    _emit_status(status_stream, tail_ev, decision, breaker)
-                    if on_event is not None:
-                        on_event(tail_ev, decision)
-        return summarize_events(breaker.session_id, all_events, fuse_state=breaker.state)
-
-    # Real-time tail loop
-    interval = max(0.01, float(poll_interval))
+    breakers = {}
+    first = True
+    stop = stop_event or threading.Event()
     try:
-        while not (stop_event is not None and stop_event.is_set()):
-            if stop_event is not None:
-                if stop_event.wait(interval):
-                    break
-            else:
-                time.sleep(interval)
-            _drain_all(allow_incomplete=False)
+        while True:
+            for path in _discover_jsonl_files(path_list):
+                if path.is_relative_to(get_sessions_dir(base_dir).resolve()):
+                    continue
+                ids = {session_id or _peek_file_session_id(path) or path.stem}
+                if not session_id:
+                    with path.open("rb") as log:
+                        for line in log:
+                            try:
+                                row = json.loads(line)
+                            except ValueError:
+                                continue
+                            if isinstance(row, dict) and (sid := _extract_session_id(row)):
+                                ids.add(sid)
+                for sid in sorted(ids):
+                    if sid not in breakers:
+                        breakers[sid] = CircuitBreaker(sid, config, base_dir)
+                    br = breakers[sid]
+                    for event, decision in _ingest(path, br, "watch", first and from_end,
+                                                   not session_id and len(ids) > 1):
+                        _emit_status(status_stream, event, decision, br)
+                        if on_event:
+                            on_event(event, decision)
+            first = False
+            if not follow or stop.wait(poll_interval):
+                break
     except KeyboardInterrupt:
         pass
-
-    return summarize_events(breaker.session_id, all_events, fuse_state=breaker.state)
-
-
-# --------------------------------------------------------------------------- #
-# 5. Claude Code & Codex Hook Engine
-# --------------------------------------------------------------------------- #
-
-
-def _cursor_path(session_id: str, base_dir: str | Path | None = None) -> Path:
-    return get_sessions_dir(base_dir) / f"{sanitize_session_id(session_id)}{CURSOR_SUFFIX}"
-
-
-def _load_transcript_cursors(session_id: str, base_dir: str | Path | None = None) -> dict[str, Any]:
-    path = _cursor_path(session_id, base_dir)
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_transcript_cursors(
-    session_id: str, cursors: Mapping[str, Any], base_dir: str | Path | None = None
-) -> None:
-    sdir = get_sessions_dir(base_dir, create=True)
-    path = _cursor_path(session_id, base_dir)
-    payload = json.dumps(dict(cursors), ensure_ascii=False)
-    fd, tmp = tempfile.mkstemp(prefix=f".{sanitize_session_id(session_id)}.cur.", suffix=".tmp", dir=sdir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _ingest_transcript_incrementally(
-    transcript_path: str | Path,
-    breaker: CircuitBreaker,
-    *,
-    base_dir: Path | None = None,
-) -> tuple[list[RequestEvent], list[AlertEvent]]:
-    """Incrementally ingest newly appended JSONL lines from ``transcript_path``."""
-    tpath = Path(transcript_path).expanduser()
-    if not tpath.is_file():
-        return [], []
-
-    try:
-        resolved = str(tpath.resolve())
-        st = tpath.stat()
-    except OSError:
-        return [], []
-
-    cursors = _load_transcript_cursors(breaker.session_id, base_dir)
-    entry = cursors.get(resolved) if isinstance(cursors.get(resolved), Mapping) else {}
-    offset = int(entry.get("offset", 0))
-    prev_inode = entry.get("inode")
-    saved_model = str(entry.get("model") or "")
-
-    if prev_inode is not None and (prev_inode != st.st_ino or st.st_size < offset):
-        offset = 0
-        saved_model = ""
-
-    if st.st_size <= offset:
-        return [], []
-
-    try:
-        with open(tpath, "rb") as fh:
-            fh.seek(offset)
-            raw_bytes = fh.read()
-            new_offset = fh.tell()
-    except OSError:
-        return [], []
-
-    # Only consume complete newline-terminated lines (or full content if EOF has JSON)
-    # To avoid losing the last line when a transcript has no trailing newline, parse all
-    # valid lines and advance offset to end of last parsed line.
-    text = raw_bytes.decode("utf-8", errors="replace")
-    parser = LogStreamParser(
-        default_session_id=breaker.session_id,
-        source="hook",
-        engine=breaker.engine,
-        default_model=saved_model,
-    )
-
-    ingested: list[RequestEvent] = []
-    alerts: list[AlertEvent] = []
-    for line in text.splitlines():
-        ev = parser.parse_line(line)
-        if ev is None:
-            continue
-        dec = breaker.record_event(ev, persist=True)
-        ingested.append(ev)
-        alerts.extend(dec.alerts)
-
-    cursors[resolved] = {
-        "offset": new_offset,
-        "inode": st.st_ino,
-        "model": parser.model,
-    }
-    try:
-        _save_transcript_cursors(breaker.session_id, cursors, base_dir)
-    except OSError:
-        pass
-    return ingested, alerts
+    if len(breakers) == 1:
+        return summarize_session(next(iter(breakers)), base_dir)
+    return summarize_events(session_id or "watch", [e for sid in breakers for e in load_events(sid, base_dir)])
 
 
 def _extract_hook_tool_calls(payload: Mapping[str, Any]) -> list[str]:
@@ -1524,6 +1388,7 @@ def _build_hook_response(
     fusetap_meta = {
         "session_id": breaker.session_id,
         "tripped": breaker.state.tripped,
+        "capability": breaker.state.capability,
         "reason": reason_val,
         "total_cost_usd": round(breaker.state.total_cost_usd, 6),
         "blocked_count": breaker.state.blocked_count,
@@ -1572,8 +1437,15 @@ def handle_hook_payload(
     usage, and returns a Claude Code + Codex compatible allow/block JSON dict.
     """
     data: Mapping[str, Any] = payload if isinstance(payload, Mapping) else {}
+    sid = session_id or _extract_session_id(data, "hook")
+    breaker = CircuitBreaker(sid, config=config, base_dir=base_dir)
+    with breaker.transaction():
+        return _handle_locked(data, breaker, now)
+
+
+def _handle_locked(data, breaker, now):
     raw_event_name = str(
-        data.get("hook_event_name") or data.get("event") or data.get("hook_event") or "PreToolUse"
+        data.get("hook_event_name") or data.get("hookEventName") or data.get("event") or data.get("hook_event") or "PreToolUse"
     )
     event_key = raw_event_name.strip().lower()
     is_pre = event_key in _PRE_HOOK_EVENTS
@@ -1581,21 +1453,17 @@ def handle_hook_payload(
     is_post = event_key in _POST_HOOK_EVENTS
     is_stop = event_key in _STOP_HOOK_EVENTS
 
-    raw_sid = session_id or _extract_session_id(data, "hook")
-    resolved_sid = sanitize_session_id(raw_sid)
     ts = now if now is not None else (_extract_timestamp(data) or time.time())
-
-    breaker = CircuitBreaker.from_ledger(resolved_sid, config=config, base_dir=base_dir)
+    call_id = str(data.get("tool_use_id") or data.get("call_id") or "")
     all_alerts: list[AlertEvent] = []
 
     # 1. Incremental transcript ingestion (if provided)
     ingested_events: list[RequestEvent] = []
     transcript_path = data.get("transcript_path") or data.get("transcriptPath")
     if isinstance(transcript_path, str) and transcript_path.strip():
-        ingested_events, ingested_alerts = _ingest_transcript_incrementally(
-            transcript_path.strip(), breaker, base_dir=base_dir
-        )
-        all_alerts.extend(ingested_alerts)
+        for event, decision in _ingest(transcript_path.strip(), breaker, "hook"):
+            ingested_events.append(event)
+            all_alerts.extend(decision.alerts)
 
     # 2. Extract hook event fields
     model = _extract_model(data)
@@ -1657,6 +1525,7 @@ def handle_hook_payload(
             ev = RequestEvent(
                 timestamp=ts,
                 session_id=breaker.session_id,
+                tool_call_id=call_id,
                 source="hook",
                 provider=provider,
                 model=model,
@@ -1700,14 +1569,15 @@ def handle_hook_payload(
         )
 
     # PostToolUse / PostToolUseFailure / Stop / other hook events
-    if is_post_failure or error_signature or not usage.is_empty:
+    if is_post or is_post_failure or error_signature or not usage.is_empty:
         # When paired with PreToolUse, omit tool_calls on error-only failure hooks so
         # tool_calls aren't double-counted while error_signature still tracks error loops.
-        rec_tool_calls = tool_calls if (not error_signature and not is_post_failure) else []
+        rec_tool_calls = []
         rec_fp = fingerprint if rec_tool_calls else ""
         ev = RequestEvent(
             timestamp=ts,
             session_id=breaker.session_id,
+            tool_call_id=call_id,
             source="hook",
             provider=provider,
             model=model,
@@ -1737,6 +1607,7 @@ def handle_hook_payload(
             ev = RequestEvent(
                 timestamp=ts,
                 session_id=breaker.session_id,
+                tool_call_id=call_id,
                 source="hook",
                 provider=provider,
                 model=model,
