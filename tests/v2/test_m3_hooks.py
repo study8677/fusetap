@@ -92,3 +92,19 @@ def test_proxy_repeating_inputs(upstream):
                  for cmd in ["make", "pytest"] * 2]
     assert codes == [200, 200, 200, 429]
     assert upstream.hit_count == 3
+
+
+def test_proxy_convergence(upstream):
+    br = CircuitBreaker("live", config=FuseConfig(max_loop=3))
+
+    def respond(handler, req):
+        handler._send_json(200, {"usage": {"output_tokens": 5}, "output": [
+            {"type": "function_call", "name": "pytest", "arguments": "{}"}]})
+        return True
+
+    upstream.custom_handler = respond
+    with serve(upstream, br) as proxy:
+        for result in ["ok", "12 failed", "6 failed", "1 failed"]:
+            item = dict(type="function_call_output", output=result, is_error=result != "ok")
+            assert _http_json(proxy.url, "POST", GENERATE, dict(BODY, input=[item]))[0] == 200
+    assert not br.tripped

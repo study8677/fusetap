@@ -348,7 +348,8 @@ class LoopDetector:
         values = self._values(fingerprint, tool_calls, error_signature)
         # Completed successes and changed outcomes interrupt blind retries.
         # Keep the error stream independent so A/B failures still trip.
-        if phase == "finish" and (not values["error"] or values["error"] != self._last["error"]):
+        changed = values["error"] != self._last["error"]
+        if (phase == "finish" and not values["error"]) or (phase != "start" and changed):
             for dim in ("tool_calls", "fingerprint"):
                 self._streak[dim] = self._period_length[dim] = 0
                 self._history[dim] = []
