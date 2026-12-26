@@ -17,7 +17,6 @@ from .breaker import CircuitBreaker
 from .detector import compute_error_signature, compute_request_fingerprint
 from .ledger import (
     events_path,
-    fuse_state_path,
     summarize_events,
     summarize_session,
 )
@@ -137,17 +136,19 @@ def _kv_row(label: str, value: str, width: int, colon_col: int = 24) -> str:
 
 
 def _fmt_usd(amount: float) -> str:
-    if 0 < abs(amount) < .0001:
-        return f"${amount:.9f}".rstrip("0")
-    if amount < 0:
-        return f"-${abs(amount):.4f}"
-    return f"${amount:.4f}"
+    # Keep at least four decimals, preserving sub-cent precision through nanodollars.
+    whole, fraction = divmod(round(abs(amount) * 10**9), 10**9)
+    digits = f"{fraction:09d}".rstrip("0").ljust(4, "0")
+    return ("-" if amount < 0 else "") + f"${whole}.{digits}"
 
 
 def _fit_usd(amount, width):
+    exact = _fmt_usd(amount)
+    if len(exact) <= width:
+        return exact
     for precision in range(4, -1, -1):
         value = f"${amount:.{precision}f}"
-        if len(value) <= width:
+        if len(value) <= width and round(amount, precision):
             return value
     return f"${amount:.1e}"
 
@@ -155,11 +156,19 @@ def _fit_usd(amount, width):
 def _meter_lines(summary):
     fs = summary.fuse_state
     if not fs:
-        return ["OBSERVING"]
+        return ["OBSERVING", f"Confirmed       {_fmt_usd(summary.total_cost_usd)}"]
     label = fs.capability + (" | METERING DEGRADED" if fs.unsettled_risk_usd else "")
     lines = [label, f"Confirmed       {_fmt_usd(fs.total_cost_usd)}",
              f"In-flight       {_fmt_usd(fs.in_flight_usd)}",
              f"Unsettled risk  {_fmt_usd(fs.unsettled_risk_usd)}"]
+    counts = summary.counts
+    if counts.get("model_partial") or counts.get("model_error"):
+        lines.append(f"Partial/missing {counts.get('model_partial', 0)}  Errors {counts.get('model_error', 0)}")
+    if counts.get("tool_started") or counts.get("tool_succeeded") or counts.get("tool_failed"):
+        lines.append(f"Tools: {counts.get('tool_started', 0)} started, "
+                     f"{counts.get('tool_succeeded', 0)} ok, {counts.get('tool_failed', 0)} failed")
+    if counts.get("fallback_price"):
+        lines.append(f"Estimated pricing: {counts['fallback_price']} requests")
     if fs.cache_cause:
         lines.append(fs.cache_cause)
         lines.append({
@@ -390,7 +399,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     bar_len = 20 if inner >= 50 else max(6, inner - 28)
     lines.append(_kv_row("Cache Hit Rate", _progress_bar(summary.cache_hit_rate, bar_len), w))
     savings_str = _savings(summary.cache_savings_usd)
-    lines.append(_kv_row("Est. Cache Savings", savings_str, w))
+    lines.append(_kv_row("Cache" if summary.cache_savings_usd < 0 else "Est. Cache Savings", savings_str, w))
     if summary.cache_avalanche_count > 0:
         avalanche_str = f"[!] {summary.cache_avalanche_count} detected"
     else:

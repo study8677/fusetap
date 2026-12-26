@@ -709,7 +709,7 @@ class BreakerDecision:
 class SessionSummary:
     """Aggregate view of a session, produced by ``ledger.summarize_session``.
 
-    * ``request_count`` counts NON-blocked events; ``blocked_count`` blocked ones.
+    * request_count counts completed successful model events; ``blocked_count`` blocked ones.
     * ``cache_hit_rate`` = cache_read / (input + cache_read + cache_creation).
     * ``cache_savings_usd`` = sum of per-event NET ``cost.cache_savings``.
     * ``cache_avalanche_count`` = number of events carrying >= 1 ``cache_avalanche`` alert.
@@ -740,10 +740,12 @@ class SessionSummary:
     top_turns: list[dict[str, Any]] = field(default_factory=list)
     alerts: list[AlertEvent] = field(default_factory=list)
     fuse_state: FuseState | None = None
+    counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
+            "counts": self.counts,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "duration_sec": self.duration_sec,
@@ -771,6 +773,7 @@ class SessionSummary:
         ended = data.get("ended_at")
         return cls(
             session_id=str(data.get("session_id", "")),
+            counts=dict(data.get("counts", {})),
             started_at=_as_float(started) if started is not None else None,
             ended_at=_as_float(ended) if ended is not None else None,
             duration_sec=_as_float(data.get("duration_sec")),

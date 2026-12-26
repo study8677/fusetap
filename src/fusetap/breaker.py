@@ -278,8 +278,9 @@ class CircuitBreaker:
         self._recent.append((normalize_model_name(model), cost))
         if len(self._recent) > 50:
             del self._recent[: len(self._recent) - 50]
-        if in_window:
+        if in_window and self.rate_cap_usd > 0:
             self._window.append((ts, cost))
+            self.window_cost(ts)
 
     def _observe_detectors(self, event: RequestEvent, ts: float) -> list[AlertEvent]:
         alerts: list[AlertEvent] = []
@@ -411,7 +412,7 @@ class CircuitBreaker:
             elif not event.cost.pricing_model and not event.usage.is_empty:
                 event.cost = self.engine.calculate(event.model, event.usage)
             cost = max(0.0, event.cost.total_cost)
-            self.state.total_cost_usd += cost
+            self.state.total_cost_usd = (round(self.total_cost * NANO) + round(cost * NANO)) / NANO
             if cost > 0:
                 self._remember_cost(event.model, cost, ts)
 
@@ -567,6 +568,8 @@ class CircuitBreaker:
             return {
                 "session_id": self.session_id,
                 "state": self.state.to_dict(),
+                "capability": self.state.capability,
+                "metering": "METERING DEGRADED" if self.state.unsettled_risk_usd else "COMPLETE",
                 "config": self.config.to_dict(),
                 "window_cost_usd": usd,
                 "window_requests": n,

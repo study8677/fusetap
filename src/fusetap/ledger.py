@@ -167,7 +167,11 @@ def summarize_events(
             summary.ended_at = max(stamps)
             summary.duration_sec = max(0.0, summary.ended_at - summary.started_at)
 
+    confirmed = 0
     stop_loss_events = 0.0
+    counts = summary.counts
+    def count(key):
+        counts[key] = counts.get(key, 0) + 1
     turns: list[dict] = []
     for idx, ev in enumerate(events):
         summary.alerts.extend(ev.alerts)
@@ -176,11 +180,21 @@ def summarize_events(
             stop_loss_events += ev.estimated_saved_usd
             continue
         if ev.metering_status == "NOT_APPLICABLE":
+            if "post" in ev.endpoint.lower():
+                count("tool_failed" if ev.error_signature else "tool_succeeded")
+            else:
+                count("tool_started")
             continue
+        if ev.metering_status != "COMPLETE":
+            count("model_partial")
+            continue
+        count("model_error" if ev.status_code >= 400 else "model_complete")
+        if ev.cost.fallback:
+            count("fallback_price")
         if ev.status_code < 400 and ev.metering_status == "COMPLETE":
             summary.request_count += 1
         u, c = ev.usage, ev.cost
-        summary.total_cost_usd += c.total_cost
+        confirmed += round(c.total_cost * NANO)
         summary.total_input_tokens += u.input_tokens
         summary.total_output_tokens += u.output_tokens
         summary.total_cache_read_tokens += u.cache_read_tokens
@@ -225,6 +239,7 @@ def summarize_events(
             }
         )
 
+    summary.total_cost_usd = confirmed / NANO
     prompt_total = (
         summary.total_input_tokens
         + summary.total_cache_read_tokens

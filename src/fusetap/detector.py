@@ -333,6 +333,11 @@ class LoopDetector:
         """Record one completed request; returns a loop alert if a streak hit the threshold."""
         values = self._values(fingerprint, tool_calls, error_signature)
         streaks = self._next(values)
+        # A changed failure is progress even when the command itself is identical.
+        if phase == "finish" and self._last["error"] and values["error"] != self._last["error"]:
+            for dim in ("tool_calls", "fingerprint"):
+                self._streak[dim] = 0
+                self._history[dim] = []
         ignored = {"error"} if phase == "start" else (
             {"tool_calls", "fingerprint"} if phase == "finish" else set())
         alert = self._alert(values, streaks, timestamp)

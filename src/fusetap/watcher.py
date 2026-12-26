@@ -59,7 +59,6 @@ from .models import (
 )
 from .pricing import PricingEngine, calculate_cost, infer_provider
 
-CURSOR_SUFFIX = ".cursor.json"
 _EXIT_CODE_RE = re.compile(r"(?i)\bexit\s+code:\s*([1-9]\d*)")
 _GLOB_CHARS = frozenset("*?[")
 
@@ -1229,7 +1228,7 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 row = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or _is_fusetap_event_dict(row) or "schema_version" in row and "checksum" in row:
                 continue
             sid = _extract_session_id(row, sid)
             if filter_session and sid != breaker.session_id:
@@ -1249,13 +1248,17 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
             if ev and isinstance(msg, dict) and msg.get("id") and row.get("requestId"):
                 identity = json.dumps([sid, msg["id"], row["requestId"]])
                 logical = hashlib.sha256(identity.encode()).hexdigest()
-                old = state.get("logical", {}).get(logical, [])
-                if logical in state.get("logical", {}):
+                old = state.get("logical", {}).get(logical, {})
+                previous = old.get("tools", [])
+                if old.get("charged"):
                     ev.usage, ev.cost = UsageRecord(), CostBreakdown()
-                    ev.tool_calls = [t for t in ev.tool_calls if t not in old]
-                    if not ev.tool_calls:
-                        ev = None
-                details.update(logical=logical, blocks=old + (ev.tool_calls if ev else []))
+                ev.tool_calls = [t for t in ev.tool_calls if t not in previous]
+                details.update(logical=logical, blocks={
+                    "tools": previous + ev.tool_calls,
+                    "charged": bool(old.get("charged") or not ev.usage.is_empty),
+                })
+                if not ev.tool_calls and ev.usage.is_empty:
+                    ev = None
             if ev and not baseline:
                 pairs.append((ev, breaker.record_event(ev, **details)))
             else:
@@ -1667,6 +1670,11 @@ def run_hook_stdin(
         session_id=session_id,
         base_dir=base_dir,
     )
+    # Stop hooks must not ask the host to resume work by returning "block".
+    name = payload.get("hook_event_name") or payload.get("hookEventName") or ""
+    if str(name).lower() in _STOP_HOOK_EVENTS:
+        result.pop("hookSpecificOutput", None)
+        result.pop("decision", None)
     out_stream.write(json.dumps(result, ensure_ascii=False) + "\n")
     out_stream.flush()
     return 0
