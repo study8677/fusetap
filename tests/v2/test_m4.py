@@ -169,3 +169,50 @@ def test_unknown_burst(upstream, breaker):
         codes = [job.result() for job in jobs]
     print(codes.count(200), breaker.total_cost)
     assert 2 <= codes.count(200) <= 4 and breaker.total_cost <= 1 and not breaker.tripped
+
+
+def test_volatile_tool_tail():
+    from fusetap.detector import compute_request_fingerprint
+
+    def digest(i, failed):
+        body = turn("patch", i, f"{failed} failed in {i}.2s")[1]
+        return compute_request_fingerprint("model", body)
+
+    assert digest(1, 12) == digest(3, 12)
+    assert digest(1, 12) != digest(3, 6)
+    assert digest(1, 12) != digest(2, 12)
+    assert compute_request_fingerprint("model", "Attempt 1") != compute_request_fingerprint("model", "Attempt 2")
+
+
+def test_gemini_structured_error():
+    def signature(i, failed):
+        body = turn("gemini", i, f"{failed} failed")[1]
+        response = body["contents"][-1]["parts"][0]["functionResponse"]["response"]
+        response.update(duration_ms=i, attempt=i)
+        return _extract_request_error_signature(body)
+
+    assert signature(1, 12) == signature(2, 12) != signature(3, 6)
+
+
+def test_watch_text_gap():
+    from fusetap.detector import LoopDetector
+
+    detector = LoopDetector(3)
+    for turn_id in ["a", "b", "text-only", "c"]:
+        assert detector.observe(logical_id=turn_id) is None
+        if turn_id != "text-only":
+            assert detector.observe(tool_calls=["pytest"], logical_id=turn_id) is None
+    assert detector.streaks["tool_calls"] == 1
+
+
+def test_history_tracks_input_growth_and_limits(breaker):
+    from fusetap.models import RequestEvent, UsageRecord
+
+    model = "gpt-5"
+    breaker.record_event(RequestEvent(model=model, usage=UsageRecord(output_tokens=10000, cache_read_tokens=10000)))
+    fuse_state_path("live").unlink()
+    assert breaker.reserve_estimated("small", model, 20000, 500).allowed
+    expected = UsageRecord(input_tokens=10000, cache_read_tokens=10000, output_tokens=500)
+    assert breaker.state.in_flight_usd == pytest.approx(breaker.engine.calculate(model, expected).total_cost)
+    assert not breaker.reserve_estimated("large", model, 1000000, 500).allowed
+    assert not breaker.tripped
