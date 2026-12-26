@@ -41,7 +41,7 @@ def _apply(state, event):
     if kind == "request_admitted":
         state["reserved"][key] = amount
     elif kind == "request_interrupted":
-        state["unsettled"][key] = max(state["reserved"].pop(key), amount)
+        state["unsettled"][key] = max(state["reserved"].pop(key, 0), amount)
     elif kind == "request_completed":
         state["reserved"].pop(key, None)
         state["unsettled"].pop(key, None)
@@ -127,22 +127,22 @@ class SessionStore:
         # Use a separate buffered reader for full rebuilds. The writer stays
         # unbuffered so the fault hooks correspond to actual writes.
         with (self.path / "events.jsonl").open("rb") as reader:
-            self._replay(reader, log, state)
+            fragment = self._replay(reader, state)
         if state["sequence"] < minimum_sequence:
             raise ValueError("journal lost previously checkpointed events")
+        if fragment:
+            # Only seal uncommitted bytes after validating the journal prefix.
+            self._write(log, b"!\n")
         os.fsync(log.fileno())
         self._checkpoint(log, state)
         return state
 
-    def _replay(self, reader, log, state):
+    def _replay(self, reader, state):
         reader.seek(state["offset"])
         for line in reader:
             if not line.endswith(b"\n"):
                 warnings.warn(f"truncated event at {state['offset']}")
-                # Never promote a possibly complete but uncommitted JSON object.
-                # Seal the fragment as an invalid line before the next append.
-                self._write(log, b"!\n")
-                break
+                return True
             try:
                 event = _unpack(line)
             except ValueError as exc:
@@ -154,6 +154,7 @@ class SessionStore:
                     raise ValueError("invalid session, schema or sequence")
                 _apply(state, event)
             state["offset"] = reader.tell()
+        return False
 
     @staticmethod
     def _write(file, raw):

@@ -407,6 +407,7 @@ def _usage_diff(cur: UsageRecord, prev: UsageRecord | None) -> UsageRecord:
         output_tokens=max(0, cur.output_tokens - prev.output_tokens),
         cache_read_tokens=max(0, cur.cache_read_tokens - prev.cache_read_tokens),
         cache_creation_tokens=max(0, cur.cache_creation_tokens - prev.cache_creation_tokens),
+        cache_write_1h_tokens=max(0, cur.cache_write_1h_tokens - prev.cache_write_1h_tokens),
         reasoning_tokens=max(0, cur.reasoning_tokens - prev.reasoning_tokens),
     )
 
@@ -1250,12 +1251,14 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 logical = hashlib.sha256(identity.encode()).hexdigest()
                 old = state.get("logical", {}).get(logical, {})
                 previous = old.get("tools", [])
-                if old.get("charged"):
-                    ev.usage, ev.cost = UsageRecord(), CostBreakdown()
+                # Legacy checkpoints only know whether the block was charged.
+                prior = ev.usage if old.get("charged") else UsageRecord.from_dict(old.get("usage"))
+                cumulative = prior.merge_max(ev.usage)
+                ev.usage, ev.cost = _usage_diff(cumulative, prior), CostBreakdown()
                 ev.tool_calls = [t for t in ev.tool_calls if t not in previous]
                 details.update(logical=logical, blocks={
                     "tools": previous + ev.tool_calls,
-                    "charged": bool(old.get("charged") or not ev.usage.is_empty),
+                    "usage": cumulative.to_dict(),
                 })
                 if not ev.tool_calls and ev.usage.is_empty:
                     ev = None
