@@ -48,7 +48,7 @@ def test_combined_changes_attributed_once(tmp_path, drop_projection):
     first, second = summary.prefix_diffs
     assert first["cause"] == "system_prompt_mutated"
     block = first["system_prompt"]
-    assert block["block_index"] == 1 and block["chunk_offset"] == 64
+    assert block["block_index"] == 1 and block["offset"] == 80
     assert block["old_hash"] != block["new_hash"]
     assert first["tools"] == {"added": ["edit"], "removed": ["write"], "changed": ["read"]}
     assert first["messages"]["index"] == 1 and first["messages"]["new_role"] == "tool"
@@ -121,3 +121,29 @@ def test_price_fallback(model, usd):
     assert ev.prefix_diff["wasted_tokens"] == 3000
     assert ev.prefix_diff["wasted_usd"] == pytest.approx(usd)
     json.dumps(ev.to_dict(), allow_nan=False)
+
+
+def test_missing_body_breaks_comparison(tmp_path):
+    parser = LogStreamParser()
+    path = tmp_path / "gaps.jsonl"
+    for reads, body in [(9000, {"system": "a"}), (100, {}), (0, {"system": "b"})]:
+        row = json.dumps(dict(body, model="gpt-5", usage={
+            "input_tokens": 10000, "cached_input_tokens": reads}))
+        assert not parser.parse_line(row).prefix_diff
+        with path.open("a") as out:
+            out.write(row + "\n")
+        summary = watch_paths(path)
+    assert summary.cache_avalanche_count == 1
+    assert summary.wasted_tokens == 0 and not summary.prefix_diffs
+
+
+def test_system_unicode_offset_and_long_block_limit():
+    monitor = PrefixMonitor()
+    for position in (3, 5000):
+        base = "甲" * position
+        monitor.observe(turn(9000), {"system": base + "a"})
+        event = turn(0)
+        monitor.observe(event, {"system": base + "b"})
+        block = event.prefix_diff["system_prompt"]
+        assert block["block_index"] == 0
+        assert block.get("offset") == (position if position == 3 else None)

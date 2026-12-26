@@ -1036,8 +1036,11 @@ class LogStreamParser:
             agent = data.get("agent_key") or data.get("agent_id") or data.get("agentId") or ""
             ev.agent_key = f"{ev.provider.value}:{short_hash(str(agent))}:"
             body = _request_body(data)
-            if monitor_prefix and ev.usage.total_prompt_tokens and _has_prefix(body):
-                self._monitor.observe(ev, body)
+            if monitor_prefix and ev.usage.total_prompt_tokens and ev.status_code < 400:
+                if _has_prefix(body):
+                    self._monitor.observe(ev, body)
+                else:
+                    self._monitor.forget(ev)
         return ev
 
     def flush(self) -> RequestEvent | None:
@@ -1316,16 +1319,19 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 if not ev.tool_calls and ev.usage.is_empty:
                     ev = None
             body = _request_body(row)
-            if (ev and ev.status_code < 400 and ev.usage.total_prompt_tokens and _has_prefix(body)
-                    and not continuation):
+            if ev and ev.status_code < 400 and ev.usage.total_prompt_tokens and not continuation:
                 bucket = short_hash(json.dumps([sid, ev.agent_key, normalize_model_name(ev.model)]))
-                if bucket in pending:
-                    _restore_prefix(log, pending.pop(bucket), ev, monitor)
+                prior_offset = pending.pop(bucket, None)
                 offsets.pop(bucket, None)
-                monitor.observe(ev, body)
-                offsets[bucket] = end - len(line)
-                if len(offsets) > MAX_BASELINES:
-                    del offsets[next(iter(offsets))]
+                if _has_prefix(body):
+                    if prior_offset is not None:
+                        _restore_prefix(log, prior_offset, ev, monitor)
+                    monitor.observe(ev, body)
+                    offsets[bucket] = end - len(line)
+                    if len(offsets) > MAX_BASELINES:
+                        del offsets[next(iter(offsets))]
+                else:
+                    monitor.forget(ev)
             if ev and not baseline:
                 pairs.append((ev, breaker.record_event(ev, **details)))
             else:

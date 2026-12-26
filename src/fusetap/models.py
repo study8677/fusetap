@@ -753,6 +753,7 @@ class SessionSummary:
     prefix_diffs: list[dict[str, Any]] = field(default_factory=list)
     wasted_tokens: int = 0
     wasted_usd: float = 0.0
+    storage: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -761,6 +762,7 @@ class SessionSummary:
             "prefix_diffs": [dict(diff) for diff in self.prefix_diffs],
             "wasted_tokens": self.wasted_tokens,
             "wasted_usd": self.wasted_usd,
+            "storage": dict(self.storage),
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "duration_sec": self.duration_sec,
@@ -792,6 +794,7 @@ class SessionSummary:
             prefix_diffs=[dict(diff) for diff in data.get("prefix_diffs", [])],
             wasted_tokens=_as_int(data.get("wasted_tokens")),
             wasted_usd=_as_float(data.get("wasted_usd")),
+            storage=dict(data.get("storage", {})),
             started_at=_as_float(started) if started is not None else None,
             ended_at=_as_float(ended) if ended is not None else None,
             duration_sec=_as_float(data.get("duration_sec")),

@@ -6,6 +6,7 @@ Subcommands:
 * ``fusetap hook``    — process Claude Code / Codex hook JSON from stdin
 * ``fusetap receipt`` — render shareable monospace ASCII billing receipt
 * ``fusetap status``  — inspect one session or list ``--all`` sessions
+* ``fusetap export``  — export checked journal events as JSONL
 * ``fusetap reset``   — re-arm a tripped session fuse
 * ``fusetap demo``    — run deterministic end-to-end demo & print ASCII receipt
 """
@@ -26,7 +27,8 @@ from . import __version__
 from .breaker import CircuitBreaker
 from .ledger import (
     events_path,
-    get_latest_session_id,
+    get_fusetap_dir,
+    get_sessions_dir,
     list_sessions,
     summarize_session,
 )
@@ -84,10 +86,16 @@ def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: b
         )
 
 
+def _home_path(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("Expected a non-empty home directory")
+    return Path(value)
+
+
 def _add_home_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--home",
-        type=Path,
+        type=_home_path,
         default=None,
         metavar="DIR",
         help="FuseTap ledger home directory (overrides $FUSETAP_HOME, default: ~/.fusetap)",
@@ -115,22 +123,40 @@ def _build_fuse_config(args: argparse.Namespace) -> FuseConfig:
     )
 
 
-def _resolve_target_session(
-    args: argparse.Namespace, *, require_existing: bool = True
-) -> tuple[str | None, str | None]:
-    """Resolve ``(session_id, error_message)`` from positional or ``--session`` or latest."""
-    explicit = getattr(args, "session_opt", None) or getattr(args, "session_id", None)
-    base_dir: Path | None = getattr(args, "home", None)
-    if explicit:
-        sid = explicit
-        if require_existing and not events_path(sid, base_dir).is_file():
-            return None, f"Session '{sid}' not found."
-        return sid, None
+def _validate_session_id(sid: str) -> None:
+    # IDs are hashed, so existing names with Unicode and interior slashes
+    # remain usable. Reject ambiguous paths and terminal control characters.
+    if (not sid.strip() or not sid.isprintable() or len(sid) > 128
+            or any(part in ("", ".", "..") for part in sid.replace("\\", "/").split("/"))):
+        raise ValueError("Invalid session ID: use 1-128 printable characters without path traversal")
 
-    latest = get_latest_session_id(base_dir)
-    if not latest:
-        return None, "No FuseTap sessions found. Run 'fusetap demo' or start 'fusetap proxy'."
-    return latest, None
+
+def _sessions(home):
+    sessions = list_sessions(home, strict=True)
+    if not sessions:
+        raise ValueError("No FuseTap sessions found. Run 'fusetap demo' or start 'fusetap proxy'.")
+    return sessions
+
+
+def _resolve_target_session(args: argparse.Namespace) -> str:
+    if args.session_opt is not None and args.session_id is not None:
+        raise ValueError("Specify the session ID only once")
+    sid = args.session_opt if args.session_opt is not None else args.session_id
+    if sid is None:
+        if args.command == "export":
+            raise ValueError("export requires a session ID")
+        sid = _sessions(args.home)[0]
+    _validate_session_id(sid)
+    if not events_path(sid, args.home).is_file():
+        raise ValueError(f"Session '{sid}' not found or unreadable")
+    return sid
+
+
+def _report(sid, home):
+    summary = summarize_session(sid, base_dir=home)
+    if not summary.storage.get("event_count"):
+        raise ValueError(f"Empty session '{sid}': no events recorded")
+    return summary
 
 
 # --------------------------------------------------------------------------- #
@@ -218,7 +244,13 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
-    from .watcher import watch_paths
+    from .watcher import _discover_jsonl_files, watch_paths
+
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        raise ValueError("--poll-interval must be finite and positive")
+    for path in args.paths:
+        if not path.strip() or not (Path(path).expanduser().is_dir() or _discover_jsonl_files([path])):
+            raise ValueError(f"Watch path not found or unreadable: {path!r}")
 
     fuse_cfg = _build_fuse_config(args)
     _engine(args)
@@ -233,6 +265,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         status_stream=sys.stderr,
         poll_interval=float(args.poll_interval),
     )
+    if not args.follow and not (summary.counts or summary.blocked_count):
+        raise ValueError("No session observations found in the supplied watch paths")
     if args.receipt:
         print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
@@ -252,13 +286,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
 
 def _cmd_receipt(args: argparse.Namespace) -> int:
-    sid, err = _resolve_target_session(args, require_existing=True)
-    if err or not sid:
-        print(f"fusetap receipt: {err}", file=sys.stderr)
-        return 1
-    summary = summarize_session(sid, base_dir=args.home)
+    summary = _report(_resolve_target_session(args), args.home)
     if args.json:
-        print(json.dumps(summary.to_dict(), indent=2))
+        print(json.dumps(summary.to_dict(), indent=2, allow_nan=False))
     else:
         print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
@@ -266,31 +296,48 @@ def _cmd_receipt(args: argparse.Namespace) -> int:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     if args.all:
-        sids = list_sessions(args.home)
-        summaries = [summarize_session(s, base_dir=args.home) for s in sids]
+        if args.session_id is not None or args.session_opt is not None:
+            raise ValueError("--all cannot be combined with a session ID")
+        summaries = [_report(s, args.home) for s in _sessions(args.home)]
         if args.json:
-            print(json.dumps([s.to_dict() for s in summaries], indent=2))
+            print(json.dumps([s.to_dict() for s in summaries], indent=2, allow_nan=False))
         else:
             print(render_sessions_table(summaries))
         return 0
 
-    sid, err = _resolve_target_session(args, require_existing=True)
-    if err or not sid:
-        print(f"fusetap status: {err}", file=sys.stderr)
-        return 1
-    summary = summarize_session(sid, base_dir=args.home)
+    summary = _report(_resolve_target_session(args), args.home)
     if args.json:
-        print(json.dumps(summary.to_dict(), indent=2))
+        print(json.dumps(summary.to_dict(), indent=2, allow_nan=False))
     else:
         print(render_status(summary))
     return 0
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    from tempfile import SpooledTemporaryFile
+    from .storage import SessionStore
+
+    sid = _resolve_target_session(args)
+    store = SessionStore(get_fusetap_dir(args.home), sid)
+    if args.output == "-":
+        # Stage before stdout so a bad checksum cannot produce a partial export.
+        with SpooledTemporaryFile(max_size=1 << 20) as out:
+            store.write_jsonl(out, require_events=True)
+            out.seek(0)
+            for line in out:
+                sys.stdout.write(line.decode("ascii"))
+    else:
+        dest = Path(args.output).expanduser()
+        if not args.output.strip() or dest.is_dir() or dest.resolve().is_relative_to(
+                get_sessions_dir(args.home).resolve()):
+            raise ValueError("Export requires a file outside the sessions directory")
+        store.export_jsonl(dest, overwrite=False, require_events=True)
+    return 0
+
+
 def _cmd_reset(args: argparse.Namespace) -> int:
-    sid, err = _resolve_target_session(args)
-    if err:
-        print(err, file=sys.stderr)
-        return 1
+    sid = _resolve_target_session(args)
+    _report(sid, args.home)
     from .control import reset_session
     state = reset_session(sid, args.home)
     print(
@@ -491,6 +538,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_home_arg(p_status)
     p_status.set_defaults(_handler=_cmd_status)
 
+    export = sub.add_parser("export", help="Export checksummed session events as JSONL")
+    export.add_argument("session_id", nargs="?", help="Session ID")
+    export.add_argument("--session", dest="session_opt", help="Session ID (flag alias)")
+    export.add_argument("-o", "--output", default="-", metavar="FILE",
+                        help="New JSONL file outside the ledger (default: stdout)")
+    _add_home_arg(export)
+    export.set_defaults(_handler=_cmd_export)
+
     # 6. fusetap reset
     p_reset = sub.add_parser(
         "reset",
@@ -554,9 +609,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
+        if getattr(args, "session", None) is not None:
+            _validate_session_id(args.session)
+        if not 1 <= getattr(args, "width", 60) <= 4096:
+            raise ValueError("--width must be between 1 and 4096")
+        if not 0 <= getattr(args, "port", 0) <= 65535:
+            raise ValueError("--port must be between 0 and 65535")
+        home = get_fusetap_dir(args.home)
+        if home.exists() and not home.is_dir():
+            raise ValueError(f"Ledger home is not a directory: {home}")
         return int(handler(args))
-    except (ValueError, RuntimeError, OSError, sqlite3.DatabaseError) as exc:
-        print(f"fusetap: {exc}", file=sys.stderr)
+    except sqlite3.DatabaseError as exc:
+        print(f"fusetap {args.command}: Cannot read or update SQLite database: {exc}", file=sys.stderr)
+        return 1
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        print(f"fusetap {args.command}: Invalid input or damaged session data ({exc})", file=sys.stderr)
+        return 1
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"fusetap {args.command}: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

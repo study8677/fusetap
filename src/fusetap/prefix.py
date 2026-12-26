@@ -14,6 +14,7 @@ from .pricing import get_default_engine, normalize_model_name
 MAX_BASELINES = 32
 MAX_MESSAGES = 1024
 MAX_BLOCKS = 64
+MAX_CHARS = 4096
 MAX_TOOLS = 128
 MAX_NAMES = 8
 _ROLES = ("system", "developer", "user", "assistant", "model", "tool", "function")
@@ -58,13 +59,18 @@ def _system_blocks(body, messages):
                 yield msg["role"], block
 
 
-def _block(source, block):
+def _block(source, block, remaining):
     text = block.get("text") if isinstance(block, dict) else block
     if not isinstance(text, str):
         text = ""
-    # Locate the changed 64-character region without retaining prompt text.
-    chunks = tuple(_digest(text[i:i+64]) for i in range(0, min(len(text), 4096), 64))
-    return _digest(stable_json([source, block])), len(text), chunks
+    # Hash successive prefixes, not individual characters. Equal characters
+    # in different positions do not expose a substitution pattern.
+    rolling = hashlib.blake2b(key=_KEY, digest_size=8)
+    positions = []
+    for char in text[:remaining]:
+        rolling.update(char.encode("utf8", "replace"))
+        positions.append(rolling.digest())
+    return _digest(stable_json([source, block])), len(text), positions
 
 
 def _tools(raw):
@@ -97,7 +103,12 @@ class _Snapshot:
         messages = _items(next((body[k] for k in ("messages", "contents", "input", "prompt")
                                 if k in body), None))
         tools = body.get("tools") or []
-        blocks = [_block(*pair) for pair in islice(_system_blocks(body, messages), MAX_BLOCKS)]
+        blocks = []
+        remaining = MAX_CHARS
+        for source, block in islice(_system_blocks(body, messages), MAX_BLOCKS):
+            signature = _block(source, block, remaining)
+            remaining -= len(signature[2])
+            blocks.append(signature)
         history = []
         for index, msg in enumerate(messages[:MAX_MESSAGES]):
             role = _role(msg)
@@ -117,7 +128,7 @@ def _changes(old, new):
         info = dict(block_index=i, old_hash=a[0], new_hash=b[0], old_chars=a[1], new_chars=b[1])
         for j, (left, right) in enumerate(zip_longest(a[2], b[2])):
             if left != right:
-                info["chunk_offset"] = 64 * j
+                info["offset"] = j
                 break
         changes["system_prompt"] = info
         break
@@ -155,12 +166,18 @@ class PrefixMonitor:
         self.history = {}
         self.engine = engine
 
+    @staticmethod
+    def _key(event):
+        return event.session_id, event.provider, normalize_model_name(event.model), event.agent_key
+
+    def forget(self, event):
+        self.history.pop(self._key(event), None)
+
     def observe(self, event, body):
         event.prefix_diff = {}
         if event.metering_status != "COMPLETE" or event.status_code >= 400 or event.blocked:
             return ""
-        group = (event.session_id, event.provider, normalize_model_name(event.model))
-        key = (*group, event.agent_key)
+        key = self._key(event)
         now = event.timestamp or time.time()
         read = event.usage.cache_read_tokens
         new = _Snapshot.capture(body, read, now)
@@ -179,7 +196,7 @@ class PrefixMonitor:
                          "messages": "prefix_mutated"}[next(iter(changes))]
             elif elapsed >= old.ttl:
                 cause = "ttl_expired"
-        elif not old and not read and any(k[:3] == group and v.reads for k, v in self.history.items()):
+        elif not old and not read and any(k[:3] == key[:3] and v.reads for k, v in self.history.items()):
             cause = "new_subagent_cold_start"
         if cause:
             missed = missed_cache_tokens(old.reads, event.usage) if old else 0

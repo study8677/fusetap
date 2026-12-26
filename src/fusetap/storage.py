@@ -129,18 +129,23 @@ class SessionStore:
         self.fault = fault
 
     @contextmanager
-    def _transaction(self, write=False):
+    def _transaction(self, write=False, *, inspect=False):
         # connect(timeout=...) installs SQLite's busy_timeout in milliseconds.
         try:
-            with closing(sqlite3.connect(self.db_path, timeout=self.timeout,
+            # Reports must never initialize a damaged or unrelated SQLite
+            # file. A legacy journal without a DB still needs first migration.
+            readonly = inspect and self.db_path.exists()
+            target = self.db_path.absolute().as_uri() + "?mode=ro" if readonly else self.db_path
+            with closing(sqlite3.connect(target, uri=readonly, timeout=self.timeout,
                                          isolation_level=None)) as db, db:
-                _enable_wal(db, self.timeout)
-                db.execute("PRAGMA synchronous=FULL")
-                if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                    db.execute("BEGIN IMMEDIATE")
+                if not readonly:
+                    _enable_wal(db, self.timeout)
+                    db.execute("PRAGMA synchronous=FULL")
                     if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                        self._initialize(db)
-                    db.commit()
+                        db.execute("BEGIN IMMEDIATE")
+                        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                            self._initialize(db)
+                        db.commit()
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                     raise ValueError("unsupported session database version")
@@ -250,10 +255,16 @@ class SessionStore:
         with self._transaction() as db:
             return _history(db, self._state(db))
 
-    def view(self):
-        """Read state and observations from the same WAL snapshot."""
-        with self._transaction() as db:
+    def view(self, *, diagnostics=False):
+        """Read state, observations and optional DB checks from one snapshot."""
+        with self._transaction(inspect=diagnostics) as db:
             state = _history(db, self._state(db))
+            if diagnostics:
+                health = db.execute("PRAGMA quick_check(1)").fetchone()[0]
+                if health != "ok":
+                    raise ValueError(f"SQLite quick_check failed: {health}")
+                state["storage"] = dict(backend="sqlite", health=health, event_count=state["sequence"],
+                                        journal_mode=db.execute("PRAGMA journal_mode").fetchone()[0])
             observations = []
             for entry in self._events(db):
                 if "observation" in entry:
@@ -268,7 +279,16 @@ class SessionStore:
             self._state(db)
             return iter(list(self._events(db)))
 
-    def export_jsonl(self, dest):
+    def write_jsonl(self, out, *, require_events=False):
+        """Write a consistent snapshot to a binary stream, verifying each row."""
+        with self._transaction(inspect=True) as db:
+            state = self._state(db)
+            if require_events and not state["sequence"]:
+                raise ValueError("Empty session: no events to export")
+            for event in self._events(db):
+                out.write(_pack(event) + b"\n")
+
+    def export_jsonl(self, dest, *, overwrite=True, require_events=False):
         """Atomically publish a checksummed, replayable JSONL snapshot."""
         dest = Path(dest)
         if dest.name in {"state.db", "state.db-shm", "state.db-wal", "state.db-journal"} or (
@@ -277,11 +297,13 @@ class SessionStore:
             raise ValueError("cannot overwrite session data")
         out = NamedTemporaryFile(dir=dest.parent, delete=False)
         try:
-            with out, self._transaction() as db:
-                self._state(db)
-                for event in self._events(db):
-                    out.write(_pack(event) + b"\n")
-            os.replace(out.name, dest)
+            with out:
+                self.write_jsonl(out, require_events=require_events)
+            if overwrite:
+                os.replace(out.name, dest)
+            else:
+                # Atomically publish without clobbering an existing destination.
+                os.link(out.name, dest)
         finally:
             Path(out.name).unlink(missing_ok=True)
         return dest

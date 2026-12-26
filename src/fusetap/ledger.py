@@ -92,13 +92,15 @@ def load_events(session_id, base_dir=None):
     return list(iter_events(session_id, base_dir))
 
 
-def _session_id(directory):
+def _session_id(directory, strict=False):
     db_path = directory / "state.db"
     if db_path.is_file():
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
             if db.execute("PRAGMA user_version").fetchone()[0]:
                 row = db.execute("SELECT session_id FROM session WHERE sequence > 0").fetchone()
                 return row[0] if row else None
+            if strict:
+                raise ValueError(f"Invalid or uninitialized session database: {db_path}")
     legacy = directory / "events.jsonl"
     if legacy.is_file():
         with legacy.open("rb") as log:
@@ -109,11 +111,16 @@ def _session_id(directory):
                     continue
 
 
-def list_sessions(base_dir=None):
+def list_sessions(base_dir=None, *, strict=False):
     latest = {}
-    for directory in get_sessions_dir(base_dir).absolute().glob("*/"):
+    root = get_sessions_dir(base_dir).absolute()
+    if not root.exists():
+        return []
+    for directory in root.iterdir():
+        if not directory.is_dir():
+            continue
         try:
-            sid = _session_id(directory)
+            sid = _session_id(directory, strict)
             if isinstance(sid, str) and directory.name == hashlib.sha256(sid.encode()).hexdigest():
                 latest[sid] = events_path(sid, base_dir).stat().st_mtime_ns
                 # Active sessions may have committed frames awaiting checkpoint.
@@ -124,6 +131,8 @@ def list_sessions(base_dir=None):
                 if wal.st_size:
                     latest[sid] = max(latest[sid], wal.st_mtime_ns)
         except (OSError, sqlite3.DatabaseError) as exc:
+            if strict:
+                raise RuntimeError(f"Cannot read session {directory}: {exc}") from exc
             warnings.warn(f"cannot read session {directory}: {exc}")
     return sorted(latest, key=latest.get, reverse=True)
 
@@ -313,9 +322,11 @@ def summarize_session(session_id: str, base_dir: str | Path | None = None) -> Se
     """Load a session's events + fuse state and aggregate them."""
     if not events_path(session_id, base_dir).is_file():
         return SessionSummary(session_id=session_id)
-    state, rows = SessionStore(get_fusetap_dir(base_dir), session_id).view()
+    state, rows = SessionStore(get_fusetap_dir(base_dir), session_id).view(diagnostics=True)
     events = [RequestEvent.from_dict(row) for row in rows]
-    return summarize_events(session_id, events, projected_state(state))
+    summary = summarize_events(session_id, events, projected_state(state))
+    summary.storage = state["storage"]
+    return summary
 
 
 __all__ = [

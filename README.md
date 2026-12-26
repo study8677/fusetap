@@ -13,7 +13,7 @@ Coding agents (**Claude Code**, **Codex CLI**, **Antigravity / AGY**, and custom
 
 ### Highlights
 
-- **100% Python 3.11+ Standard Library** — Zero external runtime dependencies (`dependencies = []`), zero SQLite/Postgres setup, zero background daemons, zero cloud telemetry.
+- **Python 3.11+** — The proxy loads `httpx` and `h11` on startup. Hooks, transcript scans, reports and exports run with the standard library alone.
 - **Local SQLite ledgers** — Each session commits events, budget changes and transcript cursors together. [Export JSONL](#local-storage-layout) for inspection with `jq` or `grep`.
 - **Two Drop-In Modes**:
   - **Mode A (`fusetap proxy`)**: Transparent local HTTP reverse proxy with unbuffered real-time SSE (`text/event-stream`) forwarding and instant pre-flight HTTP `429` stop-loss interception.
@@ -120,6 +120,11 @@ fusetap receipt --session feature-auth --width 60
 # Compact status card for one session, or an aligned table of all sessions
 fusetap status
 fusetap status --all
+fusetap status feature-auth --json
+
+# Write a checksummed JSONL journal to stdout or a new file
+fusetap export feature-auth
+fusetap export feature-auth -o audit.jsonl
 
 # Re-arm a tripped fuse after fixing the root cause (preserves spend history)
 fusetap reset --session feature-auth
@@ -334,6 +339,30 @@ All fuses **latch** once tripped: the circuit stays open until you explicitly re
   2. **Consecutive Rebuild Streak (`rebuild_streak`)**: Fires when `>= 2` consecutive turns write `>= 2,000` `cache_creation_tokens` while `cache_read_tokens < cache_creation_tokens` (e.g., cache TTL expiry thrashing or broken cache breakpoints).
 - By default, cache avalanches emit a `cache_avalanche` warning and tag the turn `[AVALANCHE]` on your receipt. Pass `--trip-on-avalanche` on `proxy`, `watch`, or `hook` to hard-trip the circuit breaker (`cache_avalanche`).
 
+### Reading a prefix diagnosis
+
+A `[CAUSE: ...]` tag identifies a possible reason for a drop of at least 50%
+and two cached tokens. The proxy and watcher compare requests within each
+session, agent, provider and normalized model. Watcher rows need request
+fields at the top level or in `request`, `request.body`, `request_body` or
+`body`. Usage alone can trigger a cache alert but cannot identify an edit.
+
+The zero-based indices in `prefix_diffs` locate the first changed system block
+and message. Appending messages preserves the earlier history. Each baseline
+covers up to 64 system blocks, 1,024 messages and 128 tool definitions.
+The first 4,096 system characters support exact character offsets within
+each block. Tool lists show up to eight names per category. Baselines stay in
+memory for up to 32 groups. To resume, the watcher rereads prior request rows
+by file offset. Reports retain lengths and short process-keyed change hashes.
+Time gaps and cold agents are low-confidence hints.
+
+For each attributed turn, `wasted_tokens` estimates
+`max(0, min(previous_reads, current_prompt_tokens) - current_reads)`.
+The USD estimate uses the input minus cache-read rate and the model's price
+multiplier. Unknown pricing and nonpositive discounts contribute zero USD.
+Multiple changes in one turn count once. The estimate is already part of
+observed spend and adds no charge to the ledger.
+
 ### Observation Mode (`--warn-only`) & Re-Arming (`fusetap reset`)
 - **`--warn-only`**: Never blocks traffic (`allowed=True`), while still recording every alert and marking the session `WARN-ONLY (<reason>)` so you can audit thresholds safely on real workloads.
 - **`fusetap reset [--session <id>]`**: Clears the tripped latch, resets loop/avalanche detector streaks, and empties the sliding burn-rate window while preserving cumulative `total_cost_usd`, `blocked_count`, and `estimated_stop_loss_usd`. *(Note: if cumulative spend already exceeds `--max-cost`, raise `--max-cost` when resuming.)*
@@ -410,6 +439,7 @@ Create `~/.fusetap/pricing.json` (or `$FUSETAP_HOME/pricing.json`) to add privat
 | `fusetap hook` | Evaluate Claude Code / Codex hook JSON from `stdin` and write allow/block JSON to `stdout` | `--session ID`, `--max-cost 5.0`, `--max-rate-per-min 1.0`, `--max-loop 3`, `--warn-only`, `--trip-on-avalanche`, `--home DIR` |
 | `fusetap receipt` | Render shareable fixed-width monospace ASCII billing receipt (or JSON summary) | `[SESSION_ID]`, `--session ID`, `--width 60`, `--json`, `--home DIR` |
 | `fusetap status` | Show compact session fuse card, or list `--all` recorded sessions in a table | `[SESSION_ID]`, `--session ID`, `--all`, `--json`, `--home DIR` |
+| `fusetap export` | Export checksummed events to stdout or a new JSONL file | `SESSION_ID` or `--session ID`, `-o FILE`, `--home DIR` |
 | `fusetap reset` | Re-arm a tripped circuit breaker while preserving cumulative spend & stop-loss history | `[SESSION_ID]`, `--session ID`, `--home DIR` |
 | `fusetap demo` | Simulate a deterministic 10-turn multi-model session & print the ASCII receipt | `--session demo-coding-agent`, `--width 60`, `--no-save`, `--json`, `--home DIR` |
 
@@ -472,7 +502,14 @@ files. It warns about malformed rows and unfinished tails. A sequence gap or
 evidence of lost checkpointed events stops migration. Repair the source and
 retry. The legacy log no longer receives new events after migration.
 
-To inspect or export a session, replace `my-session` with its original ID.
+The `storage` object in `status --json` and `receipt --json` reports the SQLite
+journal mode, committed event count and health from the same snapshot.
+Reports run SQLite `quick_check` and verify journal sequences and checksums.
+CLI export requires an explicit session ID. Choose a new file outside the
+sessions directory. Treat exports as private because they include identifiers,
+tool names, ledger projections and transcript cursors.
+
+To inspect or export a session in Python, replace `my-session` with its original ID.
 
 ```python
 from fusetap.ledger import get_fusetap_dir

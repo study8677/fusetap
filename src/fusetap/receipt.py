@@ -31,6 +31,7 @@ from .models import (
     SessionSummary,
     UsageRecord,
 )
+from .prefix import PrefixMonitor
 from .pricing import PricingEngine
 
 _DATE_SUFFIX_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
@@ -162,6 +163,9 @@ def _meter_lines(summary):
     lines = [label, f"Confirmed       {_fmt_usd(fs.total_cost_usd)}",
              f"In-flight       {_fmt_usd(fs.in_flight_usd)}",
              f"Unsettled risk  {_fmt_usd(fs.unsettled_risk_usd)}"]
+    if summary.storage:
+        db = summary.storage
+        lines.append(f"SQLite {db['journal_mode'].upper()}  {db['event_count']} events  DB {db['health']}")
     counts = summary.counts
     if counts.get("model_partial") or counts.get("model_error"):
         lines.append(f"Partial/missing {counts.get('model_partial', 0)}  Errors {counts.get('model_error', 0)}")
@@ -192,8 +196,8 @@ def _prefix_lines(summary):
         yield f"Turn #{diff['turn']}  {diff['elapsed_sec']}s gap  {diff['confidence']} confidence"
         if block := diff.get("system_prompt"):
             yield f"system_prompt block[{block['block_index']}]"
-            if "chunk_offset" in block:
-                yield f"64-char chunk at {block['chunk_offset']}"
+            if "offset" in block:
+                yield f"First changed character at {block['offset']}"
             yield f"{block['old_chars']} -> {block['new_chars']} chars"
             yield f"{block['old_hash']} -> {block['new_hash']}"
         if tools := diff.get("tools"):
@@ -597,10 +601,14 @@ def render_sessions_table(summaries: list[SessionSummary]) -> str:
                 _fmt_usd(s.cache_savings_usd),
                 _fmt_usd(s.estimated_stop_loss_usd),
                 _fmt_duration(s.duration_sec),
+                (f"SQLite {s.storage['journal_mode'].upper()} {s.storage['health']}" if s.storage else "-"),
+                str(s.storage.get("event_count", "-")),
+                f"{s.wasted_tokens} / {_fmt_usd(s.wasted_usd)}",
             )
         )
 
-    headers = ("SESSION", "STATUS", "CAPABILITY", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION")
+    headers = ("SESSION", "STATUS", "CAPABILITY", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION",
+               "STORAGE", "EVENTS", "EST. WASTE (TOK/USD)")
     left_aligned = {0, 1}
     widths = [
         max(len(headers[i]), *(len(r[i]) for r in rows))
@@ -851,6 +859,8 @@ def generate_demo_session(
         ),
     ]
 
+    monitor = PrefixMonitor(engine)
+    system = "Coding assistant"
     for offset, model, endpoint, usage, pre_msgs, tool_calls, err_sig, latency_ms in script:
         ts = t0 + offset
         fp = compute_request_fingerprint(model, pre_msgs)
@@ -891,6 +901,9 @@ def generate_demo_session(
             tool_calls=tool_calls,  # normalized inside record_event
             error_signature=err_sig,
         )
+        if pre_msgs[0]["content"].startswith("[SYSTEM PROMPT MUTATED"):
+            system += f" at {ts}"
+        monitor.observe(ev, {"system": system})
         breaker.record_event(ev, now=ts, persist=persist)
         events.append(ev)
 
