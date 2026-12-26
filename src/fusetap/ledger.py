@@ -7,6 +7,7 @@ import re
 import hashlib
 import uuid
 from .storage import SessionStore
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterable
 
@@ -154,6 +155,28 @@ def reset_fuse_state(session_id, base_dir=None, now=None):
 TOP_TURNS_LIMIT = 5
 
 
+def _logical_turns(events):
+    """Fold billed deltas without mutating ledger observations or repricing."""
+    turns = []
+    positions = {}
+    for ev in events:
+        if not ev.logical_id or ev.metering_status != "COMPLETE":
+            turns.append(ev)
+            continue
+        if ev.logical_id not in positions:
+            positions[ev.logical_id] = len(turns)
+            turns.append(ev)
+            continue
+        index = positions[ev.logical_id]
+        prior = turns[index]
+        nanos = round(prior.cost.total_cost * NANO) + round(ev.cost.total_cost * NANO)
+        cost = replace(prior.cost, total_cost=nanos / NANO,
+                       cache_savings=prior.cost.cache_savings + ev.cost.cache_savings)
+        turns[index] = replace(prior, cost=cost, usage=prior.usage + ev.usage,
+                               alerts=prior.alerts + ev.alerts)
+    return turns
+
+
 def summarize_events(
     session_id: str, events: list[RequestEvent], fuse_state: FuseState | None = None
 ) -> SessionSummary:
@@ -173,7 +196,7 @@ def summarize_events(
     def count(key):
         counts[key] = counts.get(key, 0) + 1
     turns: list[dict] = []
-    for idx, ev in enumerate(events):
+    for idx, ev in enumerate(_logical_turns(events)):
         summary.alerts.extend(ev.alerts)
         if ev.blocked:
             summary.blocked_count += 1

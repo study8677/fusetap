@@ -1250,6 +1250,7 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 identity = json.dumps([sid, msg["id"], row["requestId"]])
                 logical = hashlib.sha256(identity.encode()).hexdigest()
                 old = state.get("logical", {}).get(logical, {})
+                ev.logical_id = logical
                 previous = old.get("tools", [])
                 # Legacy checkpoints only know whether the block was charged.
                 prior = ev.usage if old.get("charged") else UsageRecord.from_dict(old.get("usage"))

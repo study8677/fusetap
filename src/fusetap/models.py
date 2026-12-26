@@ -467,6 +467,7 @@ class RequestEvent:
     termination: str = ""
     tool_call_id: str = ""
     tool_phase: str = ""
+    logical_id: str = ""
     agent_key: str = ""
     timestamp: float = 0.0
     session_id: str = ""
@@ -494,6 +495,7 @@ class RequestEvent:
             "termination": self.termination,
             "tool_call_id": self.tool_call_id,
             "tool_phase": self.tool_phase,
+            "logical_id": self.logical_id,
             "agent_key": self.agent_key,
             "timestamp": self.timestamp,
             "session_id": self.session_id,
@@ -528,6 +530,7 @@ class RequestEvent:
             termination=data.get("termination", ""),
             tool_call_id=data.get("tool_call_id", ""),
             tool_phase=data.get("tool_phase", ""),
+            logical_id=data.get("logical_id", ""),
             agent_key=data.get("agent_key", ""),
             timestamp=_as_float(data.get("timestamp")),
             session_id=str(data.get("session_id", "")),

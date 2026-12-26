@@ -110,8 +110,8 @@ class CircuitBreaker:
         self.state.warn_only = self.config.warn_only
         self.loop_detector = LoopDetector(self.config.max_loop)
         self.cache_detector = CacheAvalancheDetector.from_config(self.config)
-        self._window: list[tuple[float, float]] = []  # (timestamp, cost) since last reset
-        self._recent: list[tuple[str, float]] = []  # (model_key, cost), newest last
+        self._window: list[tuple[float, float, str]] = []  # timestamp, cost, logical id
+        self._recent: list[tuple[str, float, str]] = []  # model, cost, logical id
         self._budget_warned: bool = False
         self._lock = threading.RLock()
 
@@ -144,9 +144,10 @@ class CircuitBreaker:
         with self._lock:
             now = time.time() if now is None else now
             cutoff = now - self.config.rate_window_sec
-            self._window = [(t, c) for (t, c) in self._window if t >= cutoff]
-            costs = [c for t, c in self._window if t <= now]
-            return sum(costs), len(costs)
+            self._window = [row for row in self._window if row[0] >= cutoff]
+            active = [row for row in self._window if row[0] <= now]
+            ids = {row[2] if len(row) > 2 and row[2] else i for i, row in enumerate(active)}
+            return sum(row[1] for row in active), len(ids)
 
     def burn_rate_per_min(self, now: float | None = None) -> float:
         """Current USD/min burn rate over the sliding window."""
@@ -281,13 +282,18 @@ class CircuitBreaker:
                 self.record_event(RequestEvent(request_id=key, metering_status="MISSING",
                                                status_code=0, termination="owner_lost"))
 
-    def _remember_cost(self, model: str, cost: float, ts: float, in_window: bool = True) -> None:
-        self._recent.append((normalize_model_name(model), cost))
+    def _remember_cost(self, model: str, cost: float, ts: float, logical_id: str) -> None:
+        if self.rate_cap_usd > 0:
+            self._window.append((ts, cost, logical_id))
+            self.window_cost(ts)
+        if logical_id:
+            for i, row in enumerate(self._recent):
+                if len(row) > 2 and row[2] == logical_id:
+                    self._recent[i] = (row[0], row[1] + cost, logical_id)
+                    return
+        self._recent.append((normalize_model_name(model), cost, logical_id))
         if len(self._recent) > 50:
             del self._recent[: len(self._recent) - 50]
-        if in_window and self.rate_cap_usd > 0:
-            self._window.append((ts, cost))
-            self.window_cost(ts)
 
     def _observe_detectors(self, event: RequestEvent, ts: float) -> list[AlertEvent]:
         alerts: list[AlertEvent] = []
@@ -423,9 +429,11 @@ class CircuitBreaker:
             cost = max(0.0, event.cost.total_cost)
             self.state.total_cost_usd = (round(self.total_cost * NANO) + round(cost * NANO)) / NANO
             if cost > 0:
-                self._remember_cost(event.model, cost, ts)
+                self._remember_cost(event.model, cost, ts, event.logical_id)
 
-            alerts = self._observe_detectors(event, ts)
+            # A cumulative usage update is not a new tool attempt.
+            continuation = event.logical_id and self._tx and self._tx.get("logical", {}).get(event.logical_id)
+            alerts = [] if continuation and not event.tool_calls else self._observe_detectors(event, ts)
             warn = self._budget_warning(ts)
             if warn is not None:
                 alerts.append(warn)
@@ -453,8 +461,8 @@ class CircuitBreaker:
         preferred, else any model); 0.0 with no history."""
         with self._lock:
             key = normalize_model_name(model)
-            same = [c for (m, c) in self._recent if key and m == key][-STOP_LOSS_SAMPLE:]
-            sample = same or [c for (_, c) in self._recent][-STOP_LOSS_SAMPLE:]
+            same = [row[1] for row in self._recent if key and row[0] == key][-STOP_LOSS_SAMPLE:]
+            sample = same or [row[1] for row in self._recent][-STOP_LOSS_SAMPLE:]
             return sum(sample) / len(sample) if sample else 0.0
 
     def record_blocked(

@@ -68,7 +68,15 @@ def _apply(state, event):
             state["trips"] += 1
         state["tripped"] = tripped
     if event.get("logical"):
-        state.setdefault("logical", {})[event["logical"]] = event["blocks"]
+        logical = state.setdefault("logical", {})
+        key, blocks = event["logical"], event["blocks"]
+        if "charged" in blocks:
+            # M2 recorded the first paid usage only on the observation.
+            usage = logical.get(key, {}).get("usage") or event.get("observation", {}).get("usage")
+            if usage and any(usage.values()):
+                blocks = dict(tools=blocks["tools"], usage=usage)
+        logical[key] = blocks
+        state["logical_version"] = 2
     state["sequence"] = event["sequence"]
     state["seen"][event["event_id"]] = event["sequence"]
 
@@ -97,6 +105,8 @@ class SessionStore:
                 except ValueError:
                     continue  # recovery already warned
                 if "observation" in entry:
+                    if entry.get("logical"):
+                        entry["observation"]["logical_id"] = entry["logical"]
                     observations.append(entry["observation"])
         return state, observations
 
@@ -116,7 +126,9 @@ class SessionStore:
             if (state["session_id"] != self.session or state["offset"] > stat.st_size
                     or (state["offset"] == stat.st_size and state["mtime"] != stat.st_mtime_ns)):
                 raise ValueError("checkpoint mismatch")
-            if state["offset"] == stat.st_size:
+            if state.get("logical") and not state.get("logical_version"):
+                state = _empty(self.session)  # one-time replay of M2 block baselines
+            elif state["offset"] == stat.st_size:
                 return state
         except FileNotFoundError:
             state = _empty(self.session)
