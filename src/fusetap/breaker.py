@@ -62,6 +62,7 @@ from .pricing import PricingEngine, get_default_engine, infer_provider, normaliz
 
 #: Number of recent request costs averaged to estimate a blocked request's cost.
 STOP_LOSS_SAMPLE = 5
+BURST_OUTPUT_TOKENS = 32768
 
 _SUGGESTIONS: dict[FuseReason, str] = {
     FuseReason.BUDGET_EXCEEDED: (
@@ -111,7 +112,8 @@ class CircuitBreaker:
         self.loop_detector = LoopDetector(self.config.max_loop)
         self.cache_detector = CacheAvalancheDetector.from_config(self.config)
         self._window: list[tuple[float, float, str]] = []  # timestamp, cost, logical id
-        self._recent: list[tuple[str, float, str]] = []  # model, cost, logical id
+        # Older journal rows end at logical id. New rows include output and cache reads.
+        self._recent = []
         self._budget_warned: bool = False
         self._lock = threading.RLock()
 
@@ -241,7 +243,7 @@ class CircuitBreaker:
                 finally:
                     self._tx = self._writer = None
 
-    def commit(self, kind, event=None, *, request_id="", amount=0, **details):
+    def commit(self, kind, event=None, *, request_id="", amount=0, risk_floor=0, **details):
         store, log = self._writer
         def history(detector):
             return {k: v for k, v in vars(detector).items() if k.startswith("_")}
@@ -254,6 +256,8 @@ class CircuitBreaker:
             if kind == "request_interrupted" and not event.usage.is_empty:
                 # A partial prompt can already cost more than the original estimate.
                 amount = round(self.engine.calculate(event.model, event.usage).total_cost * NANO)
+            if kind == "request_interrupted":
+                amount = max(amount, risk_floor)
             details.update(observation=event.to_dict(), metering_status=event.metering_status)
         op = uuid.uuid4().hex
         if event and event.tool_call_id and event.tool_phase and not event.blocked:
@@ -282,16 +286,21 @@ class CircuitBreaker:
                 self.record_event(RequestEvent(request_id=key, metering_status="MISSING",
                                                status_code=0, termination="owner_lost"))
 
-    def _remember_cost(self, model: str, cost: float, ts: float, logical_id: str) -> None:
+    def _remember_cost(self, event: RequestEvent, cost: float, ts: float) -> None:
+        logical_id = event.logical_id
+        output, reads = event.usage.output_tokens, event.usage.cache_read_tokens
         if self.rate_cap_usd > 0:
             self._window.append((ts, cost, logical_id))
             self.window_cost(ts)
         if logical_id:
             for i, row in enumerate(self._recent):
                 if len(row) > 2 and row[2] == logical_id:
-                    self._recent[i] = (row[0], row[1] + cost, logical_id)
+                    if len(row) >= 5:
+                        output += row[3]
+                        reads += row[4]
+                    self._recent[i] = (row[0], row[1] + cost, logical_id, output, reads)
                     return
-        self._recent.append((normalize_model_name(model), cost, logical_id))
+        self._recent.append((normalize_model_name(event.model), cost, logical_id, output, reads))
         if len(self._recent) > 50:
             del self._recent[: len(self._recent) - 50]
 
@@ -430,7 +439,7 @@ class CircuitBreaker:
             cost = max(0.0, event.cost.total_cost)
             self.state.total_cost_usd = (round(self.total_cost * NANO) + round(cost * NANO)) / NANO
             if cost > 0:
-                self._remember_cost(event.model, cost, ts, event.logical_id)
+                self._remember_cost(event, cost, ts)
 
             # A cumulative usage update is not a new tool attempt.
             continuation = event.logical_id and self._tx and self._tx.get("logical", {}).get(event.logical_id)
@@ -456,6 +465,37 @@ class CircuitBreaker:
             if persist:
                 self.commit(kind, event, **details)
             return self._decision(alerts)
+
+    def reserve_estimated(self, request_id, model, prompt, limit, **checks):
+        """Price the current request against the same snapshot used for admission."""
+        with self.transaction() as data:
+            key = normalize_model_name(model)
+            sample = [r for r in self._recent if r[0] == key and len(r) >= 5][-STOP_LOSS_SAMPLE:]
+            # Discount only demonstrated cache volume. Charge growth at input price.
+            reads = min(prompt, min((r[4] for r in sample), default=0))
+            typical = 8192 if limit else 512
+            if sample:
+                typical = max(2048 if limit else 512, max(r[3] for r in sample))
+            pending = data["reserved"]
+            if pending:
+                # A synchronized burst has no feedback yet. Allow a long completion
+                # and cover the gap left by the first, solo-sized reservation once.
+                burst = BURST_OUTPUT_TOKENS
+                price = self.engine.estimate_cost(model, 0, burst)
+                if 0 < self.config.max_cost < 3 * price:
+                    # Avoid reserving the entire budget for one speculative
+                    # completion on expensive models or small budgets.
+                    burst = int(burst * (self.config.max_cost / (3 * price)))
+                typical = max(typical, burst)
+            output = min(limit, typical) if limit else typical
+            usage = UsageRecord(input_tokens=prompt - reads, cache_read_tokens=reads,
+                                output_tokens=output)
+            estimate = self.engine.calculate(model, usage).total_cost
+            if pending:
+                output_cost = self.engine.estimate_cost(model, 0, output)
+                gap = len(pending) * output_cost - self.state.in_flight_usd
+                estimate += min(output_cost, max(0, gap))
+            return self.reserve(request_id, estimate, **checks)
 
     def estimate_next_cost(self, model: str | None = "") -> float:
         """Average cost of the last ``STOP_LOSS_SAMPLE`` requests (same model

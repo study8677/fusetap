@@ -7,6 +7,7 @@ import re
 import secrets
 import uuid
 from .control import active_owner
+from .ledger import NANO
 from .detector import stable_json, short_hash
 import json
 import sys
@@ -17,7 +18,7 @@ import zlib
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from .breaker import CircuitBreaker
+from .breaker import BURST_OUTPUT_TOKENS, CircuitBreaker
 from .detector import (
     compute_error_signature,
     compute_request_fingerprint,
@@ -835,6 +836,8 @@ class FuseTapProxyServer:
                 break
         url = base + target
         event = None
+        result = ""
+        limit = None
         body = {}
         if _is_llm_endpoint(method, path):
             data = _decode(raw, headers.get("content-encoding", ""))
@@ -858,17 +861,16 @@ class FuseTapProxyServer:
             loop_fp = "" if result.startswith("ok:") else fp
             if not isinstance(body.get("generationConfig", {}), dict):
                 raise ValueError("invalid generation config")
-            limit = (body.get("max_output_tokens") or body.get("max_tokens")
-                     or body.get("max_completion_tokens") or
-                     (body.get("generationConfig") or {}).get("maxOutputTokens") or 512)
-            if type(limit) is not int or not 0 < limit <= 10**9:
+            limit = next((n for n in (body.get("max_output_tokens"), body.get("max_tokens"),
+                          body.get("max_completion_tokens"), body.get("generationConfig", {}).get("maxOutputTokens"))
+                          if n is not None), None)
+            if limit is not None and (type(limit) is not int or not 0 < limit <= 10**9):
                 raise ValueError("invalid token limit")
-            estimate = max(br.estimate_next_cost(model),
-                           br.engine.estimate_cost(model, len(data) // 3 + 1, limit))
             key = uuid.uuid4().hex
             self.protected += 1
             agent = short_hash(headers.get("x-fusetap-agent", ""))
-            decision = br.reserve(key, estimate, fingerprint=loop_fp, error_signature=err)
+            decision = br.reserve_estimated(key, model, len(data) // 3 + 1, limit,
+                                            fingerprint=loop_fp, error_signature=err)
             if not decision.allowed:
                 br.record_blocked(provider, model, path, decision, stream, fp)
                 response = br.build_429_response()
@@ -883,9 +885,9 @@ class FuseTapProxyServer:
                                  request_fingerprint=fp, streaming=stream, error_signature=err,
                                  status_code=502, metering_status="MISSING",
                                  agent_key=provider.value + ":" + agent + ":")
-        await self._relay(method, url, items, raw, event, body, writer, conn, result if event else "")
+        await self._relay(method, url, items, raw, event, body, writer, conn, result, limit)
 
-    async def _relay(self, method, url, items, raw, event, body, writer, conn, result):
+    async def _relay(self, method, url, items, raw, event, body, writer, conn, result, limit):
         h = self.h11
         start = time.monotonic()
         copy = bytearray()
@@ -937,7 +939,13 @@ class FuseTapProxyServer:
                 with br.transaction():
                     if cause:
                         br.state.cache_cause = f"[CAUSE: {cause}]"
-                    br.record_event(event, result=result)
+                    # A lost response can hide a much longer generation than
+                    # the solo prediction. Never shrink partial or reserved risk.
+                    risk = 0
+                    if event.metering_status not in ("COMPLETE", "NOT_APPLICABLE"):
+                        output = min(limit or BURST_OUTPUT_TOKENS, BURST_OUTPUT_TOKENS)
+                        risk = round(br.engine.estimate_cost(event.model, 0, output) * NANO)
+                    br.record_event(event, result=result, risk_floor=risk)
                 label = " METERING DEGRADED" if br.state.unsettled_risk_usd else ""
                 self.log(f"{br.state.capability}{label} {event.status_code} {event.model} "
                          f"Confirmed ${br.total_cost:.6f} {br.state.cache_cause}")
