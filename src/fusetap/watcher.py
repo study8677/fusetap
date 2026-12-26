@@ -928,6 +928,7 @@ class LogStreamParser:
         source: str = "watch",
         engine: PricingEngine | None = None,
         default_model: str = "",
+        min_tokens: int = FuseConfig.cache_avalanche_min_tokens,
     ) -> None:
         self.default_session_id: str = default_session_id
         self.session_id: str = default_session_id
@@ -940,7 +941,7 @@ class LogStreamParser:
         self._pending_timestamp: float = 0.0
         self._pending_provider: Provider = Provider.UNKNOWN
         self._prev_codex_total: UsageRecord | None = None
-        self._monitor = PrefixMonitor(engine)
+        self._monitor = PrefixMonitor(engine, min_tokens)
 
     def reset(self) -> None:
         """Clear pending line correlation buffers (e.g. after file truncation)."""
@@ -1036,7 +1037,7 @@ class LogStreamParser:
             agent = data.get("agent_key") or data.get("agent_id") or data.get("agentId") or ""
             ev.agent_key = f"{ev.provider.value}:{short_hash(str(agent))}:"
             body = _request_body(data)
-            if monitor_prefix and ev.usage.total_prompt_tokens and ev.status_code < 400:
+            if monitor_prefix and self._monitor.eligible(ev):
                 if _has_prefix(body):
                     self._monitor.observe(ev, body)
                 else:
@@ -1183,6 +1184,7 @@ def scan_jsonl_file(
         default_session_id=breaker.session_id,
         source="watch",
         engine=breaker.engine,
+        min_tokens=breaker.config.cache_avalanche_min_tokens,
     )
     events: list[RequestEvent] = []
 
@@ -1236,7 +1238,9 @@ def _discover_jsonl_files(raw_paths: Iterable[Path | str]) -> list[Path]:
     return list(found.keys())
 
 
-def _restore_prefix(log, offset, event, monitor):
+def _restore_prefix(log, entry, event, monitor):
+    # Older cursors stored just an integer offset.
+    offset = entry["offset"] if isinstance(entry, dict) else entry
     end = log.tell()
     try:
         log.seek(offset)
@@ -1246,11 +1250,32 @@ def _restore_prefix(log, offset, event, monitor):
     finally:
         log.seek(end)
     if isinstance(row, dict) and _extract_session_id(row, event.session_id) == event.session_id:
-        previous = _parse_json_object(row, default_session_id=event.session_id,
-                                      fallback_model=event.model, engine=monitor.engine).event
+        parsed = _parse_json_object(row, default_session_id=event.session_id,
+                                    fallback_model=event.model, engine=monitor.engine)
+        previous = parsed.event
         if previous:
+            if isinstance(entry, dict):
+                previous.usage.cache_read_tokens = entry["reads"]
+                previous.provider = Provider(entry["provider"])
+            elif parsed.codex_total_only:
+                # A cumulative row alone cannot recover the previous turn's delta.
+                return
             previous.agent_key = event.agent_key
             monitor.observe(previous, _request_body(row))
+
+
+def _warm_sibling(cursors, source, offsets, event, model):
+    # A subagent can use a separate transcript. The current file's old cursor
+    # may predate truncation, so only consult its in-memory offsets.
+    def matches(entries):
+        return any(isinstance(entry, dict) and entry["reads"] > 0
+                   and entry["sid"] == event.session_id and entry["provider"] == event.provider.value
+                   and entry["model"] == model and entry["agent_key"] != event.agent_key
+                   for entry in entries.values())
+
+    return matches(offsets) or any(matches(cursor.get("prefix_offsets", {}))
+                                   for key, cursor in cursors.items()
+                                   if key != source and isinstance(cursor, dict))
 
 
 def _ingest(path, breaker, source, baseline=False, filter_session=False):
@@ -1267,11 +1292,11 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
             cursor = {}
         log.seek(cursor.get("offset", 0))
         contexts = cursor.get("contexts", {})
-        # Keep only seek positions in the cursor. A later poll (even another
-        # process) can rebuild a baseline from the original append-only log.
+        # Rebuild fingerprints from the log. Only positions, group identifiers
+        # and normalized per-turn cache reads survive a poll or hook process.
         offsets = cursor.get("prefix_offsets", {})
-        monitor = PrefixMonitor(breaker.engine)
-        pending = offsets.copy()
+        monitor = PrefixMonitor(breaker.engine, breaker.config.cache_avalanche_min_tokens)
+        pending = set(offsets)
         sid = cursor.get("sid", breaker.session_id)
         for line in log:
             if not line.endswith(b"\n"):
@@ -1319,17 +1344,25 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 if not ev.tool_calls and ev.usage.is_empty:
                     ev = None
             body = _request_body(row)
-            if ev and ev.status_code < 400 and ev.usage.total_prompt_tokens and not continuation:
-                bucket = short_hash(json.dumps([sid, ev.agent_key, normalize_model_name(ev.model)]))
-                prior_offset = pending.pop(bucket, None)
-                offsets.pop(bucket, None)
+            if ev and not continuation and monitor.eligible(ev):
+                model = normalize_model_name(ev.model)
+                bucket = short_hash(json.dumps([sid, ev.agent_key, model]))
+                prior = offsets.pop(bucket, None)
+                needs_restore = bucket in pending
+                pending.discard(bucket)
                 if _has_prefix(body):
-                    if prior_offset is not None:
-                        _restore_prefix(log, prior_offset, ev, monitor)
-                    monitor.observe(ev, body)
-                    offsets[bucket] = end - len(line)
+                    if needs_restore:
+                        _restore_prefix(log, prior, ev, monitor)
+                    reads = ev.usage.cache_read_tokens
+                    sibling = prior is None and not reads and _warm_sibling(
+                        state["cursors"], key, offsets, ev, model)
+                    monitor.observe(ev, body, warm_sibling=sibling)
+                    offsets[bucket] = dict(offset=end - len(line), reads=reads, sid=sid,
+                                           provider=ev.provider.value, model=model, agent_key=ev.agent_key)
                     if len(offsets) > MAX_BASELINES:
-                        del offsets[next(iter(offsets))]
+                        oldest = next(iter(offsets))
+                        del offsets[oldest]
+                        pending.discard(oldest)
                 else:
                     monitor.forget(ev)
             if ev and not baseline:

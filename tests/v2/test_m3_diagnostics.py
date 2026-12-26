@@ -18,7 +18,7 @@ def test_prefix_evidence(case, monkeypatch):
             "tools": [{"name": "read"}]}
     if case in ("messages", "tools"):
         body[case][-1]["cache_control"] = {"ttl": "1h"}
-    event = RequestEvent(usage=UsageRecord(cache_read_tokens=9000))
+    event = RequestEvent(usage=UsageRecord(input_tokens=3000, cache_read_tokens=9000))
     assert not monitor.observe(event, body)
     now += 310
     if case == "user":

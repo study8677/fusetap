@@ -203,6 +203,7 @@ def _logical_turns(events):
         cost = replace(prior.cost, total_cost=nanos / NANO,
                        cache_savings=prior.cost.cache_savings + ev.cost.cache_savings)
         turns[index] = replace(prior, cost=cost, usage=prior.usage + ev.usage,
+                               prefix_diff=prior.prefix_diff or ev.prefix_diff,
                                alerts=prior.alerts + ev.alerts)
     return turns
 

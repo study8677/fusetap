@@ -714,6 +714,9 @@ class BreakerDecision:
 # --------------------------------------------------------------------------- #
 
 
+WASTED_USD_BASIS = "lower_bound_excluding_cache_write_premium"
+
+
 @dataclass
 class SessionSummary:
     """Aggregate view of a session, produced by ``ledger.summarize_session``.
@@ -762,6 +765,7 @@ class SessionSummary:
             "prefix_diffs": [dict(diff) for diff in self.prefix_diffs],
             "wasted_tokens": self.wasted_tokens,
             "wasted_usd": self.wasted_usd,
+            "wasted_usd_basis": WASTED_USD_BASIS,
             "storage": dict(self.storage),
             "started_at": self.started_at,
             "ended_at": self.ended_at,

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from itertools import islice, zip_longest
 
 from .detector import missed_cache_tokens, stable_json
+from .models import FuseConfig, WASTED_USD_BASIS
 from .pricing import get_default_engine, normalize_model_name
 
 MAX_BASELINES = 32
@@ -74,6 +75,7 @@ def _block(source, block, remaining):
 
 
 def _tools(raw):
+    occurrences = {}
     for tool in _items(raw):
         if not isinstance(tool, dict):
             continue
@@ -83,16 +85,19 @@ def _tools(raw):
                 continue
             spec = fn.get("function", fn)
             name = spec.get("name") if isinstance(spec, dict) else None
+            if not name:
+                name = fn.get("type") or (next(iter(fn)) if len(fn) == 1 else "tool")
             if not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,64}", name, re.ASCII):
                 name = "tool#" + _digest(stable_json(name))[:8]
-            yield name, _digest(stable_json(fn))
+            count = occurrences[name] = occurrences.get(name, 0) + 1
+            yield name if count == 1 else f"{name}#{count}", _digest(stable_json(fn))
 
 
 @dataclass
 class _Snapshot:
     blocks: list
     tools_hash: str
-    tools: dict
+    tools: dict | None
     messages: list
     reads: int
     timestamp: float
@@ -115,7 +120,8 @@ class _Snapshot:
             if role not in ("system", "developer"):
                 history.append((index, role, _digest(stable_json(msg))))
         ttl = 3600 if _hour_cache([body.get("system"), messages, tools]) else 300
-        return cls(blocks, _digest(stable_json(tools)), dict(islice(_tools(tools), MAX_TOOLS + 1)),
+        entries = list(islice(_tools(tools), MAX_TOOLS + 1))
+        return cls(blocks, _digest(stable_json(tools)), None if len(entries) > MAX_TOOLS else dict(entries),
                    history, reads, timestamp, ttl)
 
 
@@ -135,7 +141,7 @@ def _changes(old, new):
     if old.tools_hash != new.tools_hash:
         before, after = old.tools, new.tools
         info = {}
-        if max(len(before), len(after)) > MAX_TOOLS:
+        if before is None or after is None:
             info["truncated"] = True
         else:
             for key, names in (
@@ -162,9 +168,10 @@ def _changes(old, new):
 class PrefixMonitor:
     """Compare completed turns, retaining only a bounded set of fingerprints."""
 
-    def __init__(self, engine=None):
+    def __init__(self, engine=None, min_tokens=FuseConfig.cache_avalanche_min_tokens):
         self.history = {}
         self.engine = engine
+        self.min_tokens = max(1, int(min_tokens))
 
     @staticmethod
     def _key(event):
@@ -173,9 +180,13 @@ class PrefixMonitor:
     def forget(self, event):
         self.history.pop(self._key(event), None)
 
-    def observe(self, event, body):
+    def eligible(self, event):
+        return (event.metering_status == "COMPLETE" and event.status_code < 400
+                and not event.blocked and event.usage.total_prompt_tokens >= self.min_tokens)
+
+    def observe(self, event, body, *, warm_sibling=False):
         event.prefix_diff = {}
-        if event.metering_status != "COMPLETE" or event.status_code >= 400 or event.blocked:
+        if not self.eligible(event):
             return ""
         key = self._key(event)
         now = event.timestamp or time.time()
@@ -196,7 +207,8 @@ class PrefixMonitor:
                          "messages": "prefix_mutated"}[next(iter(changes))]
             elif elapsed >= old.ttl:
                 cause = "ttl_expired"
-        elif not old and not read and any(k[:3] == key[:3] and v.reads for k, v in self.history.items()):
+        elif not old and not read and (warm_sibling or any(
+                k[:3] == key[:3] and v.reads for k, v in self.history.items())):
             cause = "new_subagent_cold_start"
         if cause:
             missed = missed_cache_tokens(old.reads, event.usage) if old else 0
@@ -204,5 +216,6 @@ class PrefixMonitor:
             event.prefix_diff = dict(cause=cause, tag=f"[CAUSE: {cause}]", elapsed_sec=elapsed,
                                      confidence="medium" if changes else "low",
                                      wasted_tokens=missed, wasted_usd=engine.cache_miss_cost(event.model, missed),
+                                     wasted_usd_basis=WASTED_USD_BASIS,
                                      price_fallback=engine.resolve(event.model)[2], **changes)
         return cause

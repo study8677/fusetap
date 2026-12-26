@@ -426,7 +426,7 @@ class PricingEngine:
         )
 
     def cache_miss_cost(self, model: str | None, tokens: int) -> float:
-        """Extra input vs cache-read cost. Never infer a discount from a fallback."""
+        """Lower bound at input minus cache-read rates, excluding cache-write premiums."""
         _, price, fallback = self.resolve(model)
         if fallback or tokens <= 0 or price.input <= price.cache_read:
             return 0.0

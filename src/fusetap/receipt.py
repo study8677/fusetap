@@ -190,7 +190,8 @@ def _advice(tag):
 
 def _prefix_lines(summary):
     yield f"Est. wasted tokens  {summary.wasted_tokens:,}"
-    yield f"Est. wasted USD     {_fmt_usd(summary.wasted_usd)}"
+    yield f"Wasted USD (lower bound)  {_fmt_usd(summary.wasted_usd)}"
+    yield "Excludes cache write premiums."
     for diff in summary.prefix_diffs:
         yield diff["tag"]
         yield f"Turn #{diff['turn']}  {diff['elapsed_sec']}s gap  {diff['confidence']} confidence"
@@ -212,7 +213,7 @@ def _prefix_lines(summary):
             yield f"messages[{msg['index']}] {msg['old_role']} -> {msg['new_role']}"
             yield f"{msg['old_hash']} -> {msg['new_hash']}"
         usd = "price unknown" if diff["price_fallback"] else _fmt_usd(diff["wasted_usd"])
-        yield f"Est. waste {diff['wasted_tokens']:,} tokens / {usd}"
+        yield f"Est. waste {diff['wasted_tokens']:,} tokens / {usd} (lower bound)"
         yield _advice(diff["tag"])
 
 
@@ -608,7 +609,7 @@ def render_sessions_table(summaries: list[SessionSummary]) -> str:
         )
 
     headers = ("SESSION", "STATUS", "CAPABILITY", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION",
-               "STORAGE", "EVENTS", "EST. WASTE (TOK/USD)")
+               "STORAGE", "EVENTS", "EST. WASTE (TOK/USD LOWER BOUND)")
     left_aligned = {0, 1}
     widths = [
         max(len(headers[i]), *(len(r[i]) for r in rows))

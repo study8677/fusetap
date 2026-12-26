@@ -352,14 +352,19 @@ and message. Appending messages preserves the earlier history. Each baseline
 covers up to 64 system blocks, 1,024 messages and 128 tool definitions.
 The first 4,096 system characters support exact character offsets within
 each block. Tool lists show up to eight names per category. Baselines stay in
-memory for up to 32 groups. To resume, the watcher rereads prior request rows
-by file offset. Reports retain lengths and short process-keyed change hashes.
+memory for up to 32 groups. Requests below the avalanche threshold (2,000
+prompt tokens by default) leave baselines unchanged. To resume, the watcher
+stores file offsets, per-turn cache reads and group identifiers, then rereads
+the original request rows. Reports retain lengths and short process-keyed change hashes.
 Time gaps and cold agents are low-confidence hints.
 
 For each attributed turn, `wasted_tokens` estimates
 `max(0, min(previous_reads, current_prompt_tokens) - current_reads)`.
-The USD estimate uses the input minus cache-read rate and the model's price
-multiplier. Unknown pricing and nonpositive discounts contribute zero USD.
+`wasted_usd` is a lower-bound estimate using the input minus cache-read rate
+and the model's price multiplier. It excludes cache write premiums, including
+Anthropic's 5-minute and 1-hour premiums. JSON labels this convention with
+`wasted_usd_basis: "lower_bound_excluding_cache_write_premium"`.
+Unknown pricing and nonpositive discounts contribute zero USD.
 Multiple changes in one turn count once. The estimate is already part of
 observed spend and adds no charge to the ledger.
 

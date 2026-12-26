@@ -309,6 +309,17 @@ def _extract_response_tool_calls(provider: Provider, data: Mapping[str, Any]) ->
 # --------------------------------------------------------------------------- #
 
 
+def _merge_google_usage(prev: UsageRecord, chunk: UsageRecord) -> UsageRecord:
+    """Merge cumulative Gemini counters before applying late cache and thought splits."""
+    prompt = max(prev.total_prompt_tokens, chunk.total_prompt_tokens)
+    candidates = max(prev.output_tokens - prev.reasoning_tokens,
+                     chunk.output_tokens - chunk.reasoning_tokens)
+    merged = prev.merge_max(chunk)
+    merged.input_tokens = prompt - merged.cache_read_tokens
+    merged.output_tokens = candidates + merged.reasoning_tokens
+    return merged
+
+
 class _SSEAccumulator:
     """Incrementally extracts model, usage, tool calls, and errors from SSE lines."""
 
@@ -372,17 +383,10 @@ class _SSEAccumulator:
             self._google_tools.extend(_extract_response_tool_calls(self.provider, obj))
             if obj.get("error"):
                 self.error_signature = compute_error_signature(error=obj["error"])
+                self.final_usage = False
             if obj.get("usageMetadata"):
-                # Gemini may report the cache split only in a later frame.
-                # Merge cumulative provider counters before subtracting reads.
-                prev, chunk = self.usage, extract_usage(self.provider, obj)
-                prompt = max(prev.total_prompt_tokens, chunk.total_prompt_tokens)
-                candidates = max(prev.output_tokens - prev.reasoning_tokens,
-                                 chunk.output_tokens - chunk.reasoning_tokens)
-                self.usage = prev.merge_max(chunk)
-                self.usage.input_tokens = prompt - self.usage.cache_read_tokens
-                self.usage.output_tokens = candidates + self.usage.reasoning_tokens
-                self.final_usage = True
+                self.usage = _merge_google_usage(self.usage, extract_usage(self.provider, obj))
+                self.final_usage = not self.error_signature
             return
         if ev_type == "message_delta" and obj.get("usage"):
             self.final_usage = True
@@ -617,7 +621,13 @@ def _meter(event, raw, encoding, sse, complete):
                 if not isinstance(obj, dict):
                     continue
                 event.model = str(obj.get("model") or event.model)
-                event.usage = event.usage.merge_max(extract_usage(event.provider, obj))
+                chunk = extract_usage(event.provider, obj)
+                if event.provider == Provider.GOOGLE:
+                    event.usage = _merge_google_usage(event.usage, chunk)
+                    if obj.get("error"):
+                        final = False
+                else:
+                    event.usage = event.usage.merge_max(chunk)
                 event.tool_calls.extend(_extract_response_tool_calls(event.provider, obj))
                 if event.status_code >= 400 or obj.get("error"):
                     event.error_signature = compute_error_signature(event.status_code, obj)
@@ -637,7 +647,7 @@ class FuseTapProxyServer:
         self.config, self.breaker = config, breaker
         self.output = status_stream or sys.stderr
         self.protected = 0
-        self.monitor = PrefixMonitor(self.breaker.engine)
+        self.monitor = PrefixMonitor(breaker.engine, breaker.config.cache_avalanche_min_tokens)
         self.tasks = set()
         self.thread = None
 
@@ -767,7 +777,7 @@ class FuseTapProxyServer:
             return self._json(writer, conn, 403, {})
         if method == "POST" and path == "/_fusetap/reset":
             br.reset()
-            self.monitor = PrefixMonitor(self.breaker.engine)
+            self.monitor.history.clear()
         elif method == "POST" and path == "/_fusetap/config":
             obj = json.loads(raw)
             value = obj.get("max_cost") if isinstance(obj, dict) else None

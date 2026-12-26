@@ -132,3 +132,54 @@ def test_responses_arguments_before_final_snapshot(golden):
         stream.feed_line(line)
     assert stream.model == "gpt-5" and not stream.final_usage
     assert stream.tool_calls() == normalize_tool_calls({"name": "lookup", "args": {"city": "上海"}})
+
+
+def test_gemini_json_array_late_cache_split(upstream, breaker):
+    frames = [
+        {"usageMetadata": {"promptTokenCount": 10240, "candidatesTokenCount": 2}},
+        {"usageMetadata": {"promptTokenCount": 10240, "cachedContentTokenCount": 8192,
+                           "candidatesTokenCount": 31, "thoughtsTokenCount": 9}},
+    ]
+
+    def respond(handler, req):
+        handler._send_json(200, frames)
+        return True
+
+    upstream.custom_handler = respond
+    path = "/v1beta/models/gemini-2.5-flash:streamGenerateContent"
+    with serve(upstream, breaker) as proxy:
+        assert json.loads(post(proxy, path, {"contents": []})) == frames
+    event, = load_events("live")
+    assert event.metering_status == "COMPLETE"
+    assert event.usage == UsageRecord(input_tokens=2048, cache_read_tokens=8192,
+                                      output_tokens=40, reasoning_tokens=9)
+    assert event.cost.total_cost == pytest.approx(.00096016)
+
+
+def test_gemini_error_after_usage_is_partial(upstream, breaker):
+    wire = (b'data: {"usageMetadata":{"promptTokenCount":10240}}\n\n'
+            b'data: {"error":{"code":500,"message":"boom"}}\n\n')
+    upstream.custom_handler = lambda handler, req: _chunks(handler, wire, 17)
+    path = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+    with serve(upstream, breaker) as proxy:
+        assert post(proxy, path, {"contents": []}) == wire
+    event, = load_events("live")
+    assert event.error_signature and event.metering_status == "PARTIAL"
+    assert event.usage.input_tokens == 10240 and breaker.state.unsettled_risk_usd > 0
+
+
+def test_proxy_short_call_preserves_hot_prefix(upstream, breaker):
+    def respond(handler, req):
+        total, cached = [(60000, 55000), (100, 0), (60000, 0)][upstream.hit_count - 1]
+        handler._send_json(200, {"usage": {"input_tokens": total, "cached_input_tokens": cached}})
+        return True
+
+    upstream.custom_handler = respond
+    with serve(upstream, breaker) as proxy:
+        for instructions in ("original", "title", "updated"):
+            post(proxy, "/v1/responses", dict(model="gpt-5", instructions=instructions, input="hello"))
+    _, short, cold = load_events("live")
+    assert not short.prefix_diff
+    assert cold.prefix_diff["cause"] == "system_prompt_mutated"
+    assert cold.prefix_diff["wasted_tokens"] == 55000
+    assert summarize_session("live").cache_avalanche_count == 1
