@@ -69,6 +69,14 @@ def _trunc(text: str, max_len: int) -> str:
     return clean[: max_len - 2] + ".."
 
 
+def _fmt_percent(percent: float, width: int) -> str:
+    """Keep the percent sign when a compact column cannot fit 100.0%."""
+    text = f"{percent:.1f}%"
+    if len(text) > width and text == "100.0%":
+        text = "100%"
+    return _trunc(text, width)
+
+
 def _rule(width: int, ch: str = "-") -> str:
     """Horizontal border line of exact ``width``."""
     fill = (_ascii_clean(ch) or "-")[0]
@@ -312,7 +320,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
                 f"{_trunc(str(reqs), req_w).rjust(req_w)} "
                 f"{_trunc(_fmt_compact_tokens(tot_tok), tok_w).rjust(tok_w)} "
                 f"{_trunc(_fmt_usd(cost_usd), cost_w).rjust(cost_w)} "
-                f"{_trunc(f'{share:.1f}%', share_w).rjust(share_w)}"
+                f"{_fmt_percent(share, share_w).rjust(share_w)}"
             )
             lines.append(_row(row_str, w))
     else:
@@ -405,7 +413,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
                 f"{_trunc(turn_label, turn_w).ljust(turn_w)} "
                 f"{t_model.ljust(t_model_w)} "
                 f"{_trunc(t_cost, t_cost_w).rjust(t_cost_w)} "
-                f"{_trunc(f'{t_hit:.1f}%', cache_w).rjust(cache_w)} "
+                f"{_fmt_percent(t_hit, cache_w).rjust(cache_w)} "
                 f"{_trunc(t_tag, tag_w).rjust(tag_w)}"
             )
             lines.append(_row(t_row, w))

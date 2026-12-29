@@ -107,6 +107,42 @@ class TestReceiptRendering:
         tricky_lines = _assert_strict_ascii_box(render_receipt(tricky, width=width), width)
         assert any("WARN-ONLY" in line for line in tricky_lines)
 
+    @pytest.mark.parametrize("width", [44, 48, 50, 60])
+    @pytest.mark.parametrize("by_cost", [True, False])
+    @pytest.mark.parametrize("percent", [0, 37.5, 100])
+    def test_receipt_percentages_fit_share_and_cache_columns(
+        self, width: int, by_cost: bool, percent: float
+    ) -> None:
+        summary = SessionSummary(
+            session_id="percentages",
+            request_count=200,
+            total_cost_usd=200.0 if by_cost else 0.0,
+            model_breakdown={
+                "first": {
+                    "requests": int(percent * 2),
+                    "cost_usd": percent * 2 if by_cost else 0.0,
+                },
+                "second": {
+                    "requests": int((100 - percent) * 2),
+                    "cost_usd": (100 - percent) * 2 if by_cost else 0.0,
+                },
+            },
+            top_turns=[
+                {"index": 0, "model": "first", "cache_hit_rate": percent / 100},
+            ],
+        )
+        lines = _assert_strict_ascii_box(render_receipt(summary, width=width), width)
+        share = next(line for line in lines if line.startswith("| first "))
+        turn = next(line for line in lines if line.startswith("| #"))
+        expected = f"{percent:.1f}%"
+
+        assert share[2:-2].split()[-1] == (
+            "100%" if percent == 100 and width < 48 else expected
+        )
+        assert turn[2:-2].split()[-2] == (
+            "100%" if percent == 100 and width < 50 else expected
+        )
+
     def test_generate_demo_session_determinism_and_status_helpers(self, tmp_path: Path) -> None:
         s1 = generate_demo_session(persist=False)
         s2 = generate_demo_session(base_dir=tmp_path, session_id="persisted-demo", persist=True)
