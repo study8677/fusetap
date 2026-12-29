@@ -272,3 +272,23 @@ class TestCLI:
         _assert_strict_ascii_box(proc.stdout.strip(), 60)
         # --no-save must not create any session files in FUSETAP_HOME
         assert not (tmp_path / "subproc_home").exists()
+
+
+@pytest.mark.parametrize("width", [44, 49, 50, 60])
+def test_top_burn_turns_header_visible_and_aligned(width: int) -> None:
+    summary = generate_demo_session(persist=False)
+    rendered = render_receipt(summary, width=width)
+    _assert_strict_ascii_box(rendered, width)
+    lines = rendered.splitlines()
+    hdr_idx = next(i for i, line in enumerate(lines) if "MODEL" in line and "COST" in line and "CACHE" in line)
+    header_inner = lines[hdr_idx][2:-2]
+    data_inner = lines[hdr_idx + 2][2:-2]
+
+    expected_turn = "TURN" if width - 4 >= 46 else "TRN"
+    assert header_inner.startswith(expected_turn)
+    assert header_inner.endswith("TAG")
+    for label in ("MODEL", "COST", "CACHE", "TAG"):
+        assert label in header_inner
+    assert header_inner.index("MODEL") == len(expected_turn) + 1
+    assert header_inner.index("TAG") + len("TAG") == len(header_inner)
+    assert len(header_inner) == len(data_inner) == width - 4

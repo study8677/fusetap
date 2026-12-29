@@ -382,8 +382,9 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     fixed_tb = turn_w + t_cost_w + cache_w + tag_w + 4
     t_model_w = max(4, inner - fixed_tb)
 
+    turn_hdr = "TURN" if turn_w >= 4 else "TRN"
     tb_header = (
-        f"{'TURN'.ljust(turn_w)} "
+        f"{turn_hdr.ljust(turn_w)} "
         f"{'MODEL'.ljust(t_model_w)} "
         f"{'COST'.rjust(t_cost_w)} "
         f"{'CACHE'.rjust(cache_w)} "
