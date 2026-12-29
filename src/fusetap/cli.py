@@ -45,6 +45,16 @@ from .receipt import (
 # --------------------------------------------------------------------------- #
 
 
+def _positive_width(value: str) -> int:
+    """argparse type for --width: a receipt needs at least one column."""
+    width = int(value)
+    if width <= 0:
+        raise argparse.ArgumentTypeError(
+            f"receipt width must be a positive integer, got {width}"
+        )
+    return width
+
+
 def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: bool = False) -> None:
     """Attach standard circuit-breaker threshold arguments to ``parser``."""
     parser.add_argument(
@@ -350,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument(
         "--width",
-        type=int,
+        type=_positive_width,
         default=60,
         help="Receipt character width when --receipt is set (default: 60)",
     )
@@ -388,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_receipt.add_argument(
         "--width",
-        type=int,
+        type=_positive_width,
         default=60,
         help="Strict receipt character width (default: 60)",
     )
@@ -465,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_demo.add_argument(
         "--width",
-        type=int,
+        type=_positive_width,
         default=60,
         help="Strict receipt character width (default: 60)",
     )

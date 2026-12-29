@@ -272,3 +272,27 @@ class TestCLI:
         _assert_strict_ascii_box(proc.stdout.strip(), 60)
         # --no-save must not create any session files in FUSETAP_HOME
         assert not (tmp_path / "subproc_home").exists()
+
+
+class TestPositiveWidthValidation:
+    """Zero/negative --width is an argument error on every receipt command."""
+
+    @pytest.mark.parametrize("argv", [
+        ["demo", "--no-save", "--width", "0"],
+        ["demo", "--no-save", "--width", "-1"],
+        ["receipt", "--width", "0"],
+        ["receipt", "--width", "-5"],
+        ["watch", "--receipt", "--width", "0"],
+        ["watch", "--receipt", "--width", "-2"],
+    ])
+    def test_non_positive_width_rejected(self, argv, capsys) -> None:
+        with pytest.raises(SystemExit) as exc:
+            main(argv)
+        assert exc.value.code != 0
+        assert "receipt width must be a positive integer" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("width", ["60", "72"])
+    def test_valid_widths_still_render(self, width, capsys) -> None:
+        assert main(["demo", "--no-save", "--width", width]) == 0
+        lines = capsys.readouterr().out.strip().splitlines()
+        assert lines and all(len(line) == int(width) for line in lines)
