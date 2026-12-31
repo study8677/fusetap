@@ -1,28 +1,19 @@
-"""Local JSONL ledger for FuseTap (no database).
-
-Layout::
-
-    $FUSETAP_HOME (default ~/.fusetap)        <- get_fusetap_dir()
-    └── sessions/                             <- get_sessions_dir()
-        ├── <session_id>.jsonl                <- one RequestEvent per line
-        └── <session_id>.fuse.json            <- FuseState
-
-Every function accepts ``base_dir``: an explicit FuseTap home directory that
-takes precedence over ``$FUSETAP_HOME``. Session IDs are sanitized with
-``sanitize_session_id`` before touching the filesystem.
-"""
-
+"""Ledger views over the session journal."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import tempfile
-import threading
-import time
+import sqlite3
+import uuid
+import warnings
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterable
 
+from .storage import SessionStore
 from .models import (
     ALERT_CACHE_AVALANCHE,
     FuseState,
@@ -30,13 +21,11 @@ from .models import (
     SessionSummary,
 )
 
-EVENTS_SUFFIX = ".jsonl"
-FUSE_SUFFIX = ".fuse.json"
 DEFAULT_SESSION_ID = "default"
 _MAX_ID_LEN = 128
 _UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
-_write_lock = threading.Lock()
+NANO = 10**9
 
 
 def sanitize_session_id(session_id: str | None) -> str:
@@ -69,87 +58,84 @@ def get_sessions_dir(base_dir: str | Path | None = None, *, create: bool = False
     return path
 
 
-def events_path(session_id: str, base_dir: str | Path | None = None) -> Path:
-    """Path of the session's JSONL event log."""
-    return get_sessions_dir(base_dir) / f"{sanitize_session_id(session_id)}{EVENTS_SUFFIX}"
+def events_path(session_id, base_dir=None):
+    internal = hashlib.sha256(session_id.encode()).hexdigest()
+    db = get_sessions_dir(base_dir) / internal / "state.db"
+    legacy = db.with_name("events.jsonl")
+    return legacy if not db.is_file() and legacy.is_file() else db
 
 
-def fuse_state_path(session_id: str, base_dir: str | Path | None = None) -> Path:
-    """Path of the session's fuse state JSON."""
-    return get_sessions_dir(base_dir) / f"{sanitize_session_id(session_id)}{FUSE_SUFFIX}"
-
-
-# --------------------------------------------------------------------------- #
-# Events
-# --------------------------------------------------------------------------- #
-
-
-def append_event(event: RequestEvent, base_dir: str | Path | None = None) -> Path:
-    """Append ``event`` as one JSON line. Sanitizes/fills ``event.session_id``.
-
-    Uses a single ``write()`` on an ``O_APPEND`` handle so concurrent writers
-    (proxy threads, watcher process) do not interleave lines.
-    """
-    event.session_id = sanitize_session_id(event.session_id)
-    get_sessions_dir(base_dir, create=True)
-    path = events_path(event.session_id, base_dir)
-    line = json.dumps(event.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n"
-    with _write_lock:
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
-    return path
-
-
-def iter_events(session_id: str, base_dir: str | Path | None = None) -> Iterable[RequestEvent]:
-    """Yield events from the session log, silently skipping malformed lines."""
+def fuse_state_path(session_id, base_dir=None):
+    """The live projection shares the event database. Never unlink it to rebuild."""
     path = events_path(session_id, base_dir)
-    if not path.is_file():
-        return
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                data = json.loads(raw)
-            except ValueError:
-                continue
-            if not isinstance(data, dict):
-                continue
-            try:
-                yield RequestEvent.from_dict(data)
-            except (TypeError, ValueError):
-                continue
+    return path if path.suffix == ".db" else path.with_name("state.json")
 
 
-def load_events(session_id: str, base_dir: str | Path | None = None) -> list[RequestEvent]:
-    """All events of a session in file (chronological append) order; [] if none."""
+def append_event(event: RequestEvent, base_dir=None):
+    event.session_id = event.session_id or DEFAULT_SESSION_ID
+    store = SessionStore(get_fusetap_dir(base_dir), event.session_id)
+    with store._locked() as (db, state):
+        kind = "request_blocked" if event.blocked else "usage_observed"
+        store._commit(db, state, kind, uuid.uuid4().hex, round(event.cost.total_cost * NANO),
+                      observation=event.to_dict())
+    return events_path(event.session_id, base_dir)
+
+
+def iter_events(session_id, base_dir=None) -> Iterable[RequestEvent]:
+    if events_path(session_id, base_dir).is_file():
+        store = SessionStore(get_fusetap_dir(base_dir), session_id)
+        for data in store.view()[1]:
+            yield RequestEvent.from_dict(data)
+
+
+def load_events(session_id, base_dir=None):
     return list(iter_events(session_id, base_dir))
 
 
-def list_sessions(base_dir: str | Path | None = None) -> list[str]:
-    """Session IDs that have an event log or fuse state, newest (mtime) first."""
-    sdir = get_sessions_dir(base_dir)
-    if not sdir.is_dir():
+def _session_id(directory, strict=False):
+    db_path = directory / "state.db"
+    if db_path.is_file():
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0]:
+                row = db.execute("SELECT session_id FROM session WHERE sequence > 0").fetchone()
+                return row[0] if row else None
+            if strict:
+                raise ValueError(f"Invalid or uninitialized session database: {db_path}")
+            return None
+    legacy = directory / "events.jsonl"
+    if legacy.is_file():
+        with legacy.open("rb") as log:
+            for line in log:
+                try:
+                    return json.loads(line)["session_id"]
+                except (ValueError, TypeError, KeyError):
+                    continue
+
+
+def list_sessions(base_dir=None, *, strict=False):
+    latest = {}
+    root = get_sessions_dir(base_dir).absolute()
+    if not root.exists():
         return []
-    latest: dict[str, float] = {}
-    for p in sdir.iterdir():
-        name = p.name
-        if name.endswith(FUSE_SUFFIX):
-            sid = name[: -len(FUSE_SUFFIX)]
-        elif name.endswith(EVENTS_SUFFIX):
-            sid = name[: -len(EVENTS_SUFFIX)]
-        else:
-            continue
-        if not sid or not p.is_file():
+    for directory in root.iterdir():
+        if not directory.is_dir():
             continue
         try:
-            mtime = p.stat().st_mtime
-        except OSError:
-            continue
-        latest[sid] = max(latest.get(sid, 0.0), mtime)
-    return [sid for sid, _ in sorted(latest.items(), key=lambda kv: (kv[1], kv[0]), reverse=True)]
+            sid = _session_id(directory, strict)
+            if isinstance(sid, str) and directory.name == hashlib.sha256(sid.encode()).hexdigest():
+                latest[sid] = events_path(sid, base_dir).stat().st_mtime_ns
+                # Active sessions may have committed frames awaiting checkpoint.
+                try:
+                    wal = (directory / "state.db-wal").stat()
+                except FileNotFoundError:
+                    continue
+                if wal.st_size:
+                    latest[sid] = max(latest[sid], wal.st_mtime_ns)
+        except (OSError, sqlite3.DatabaseError) as exc:
+            if strict:
+                raise RuntimeError(f"Cannot read session {directory}: {exc}") from exc
+            warnings.warn(f"cannot read session {directory}: {exc}")
+    return sorted(latest, key=latest.get, reverse=True)
 
 
 def get_latest_session_id(base_dir: str | Path | None = None) -> str | None:
@@ -163,78 +149,71 @@ def get_latest_session_id(base_dir: str | Path | None = None) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
-def load_fuse_state(session_id: str, base_dir: str | Path | None = None) -> FuseState | None:
-    """Load the session's ``FuseState``; None if missing or unreadable."""
-    path = fuse_state_path(session_id, base_dir)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    state = FuseState.from_dict(data)
-    state.session_id = sanitize_session_id(state.session_id or session_id)
+def projected_state(data):
+    state = FuseState.from_dict(data.get("projection", {}).get("fuse", {}))
+    state.session_id = data["session_id"]
+    state.total_cost_usd = data["confirmed"] / NANO
+    state.in_flight_usd = sum(data["reserved"].values()) / NANO
+    state.unsettled_risk_usd = sum(data["unsettled"].values()) / NANO
+    state.tripped = data["tripped"]
+    state.blocked_count = data["blocks"]
+    state.reset_count = data["resets"]
     return state
 
 
-def save_fuse_state(state: FuseState, base_dir: str | Path | None = None) -> Path:
-    """Atomically write ``state`` (tmp file + ``os.replace``)."""
-    state.session_id = sanitize_session_id(state.session_id)
-    sdir = get_sessions_dir(base_dir, create=True)
-    path = fuse_state_path(state.session_id, base_dir)
-    payload = json.dumps(state.to_dict(), ensure_ascii=False, indent=2)
-    with _write_lock:
-        fd, tmp = tempfile.mkstemp(prefix=f".{state.session_id}.", suffix=".tmp", dir=sdir)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-    return path
+def load_fuse_state(session_id, base_dir=None):
+    if events_path(session_id, base_dir).exists():
+        return projected_state(SessionStore(get_fusetap_dir(base_dir), session_id).read())
 
 
-def reset_fuse_state(
-    session_id: str, base_dir: str | Path | None = None, now: float | None = None
-) -> FuseState:
-    """Close the fuse: clear trip fields, bump ``reset_count``, set ``last_reset_at``.
-
-    Cumulative counters (cost, blocked count, stop-loss) are preserved.
-    Creates the state file if it did not exist.
-    """
-    ts = time.time() if now is None else now
-    state = load_fuse_state(session_id, base_dir) or FuseState(
-        session_id=sanitize_session_id(session_id)
-    )
-    state.tripped = False
-    state.reason = None
-    state.message = None
-    state.tripped_at = None
-    state.reset_count += 1
-    state.last_reset_at = ts
-    state.updated_at = ts
-    save_fuse_state(state, base_dir)
-    return state
+def save_fuse_state(state, base_dir=None):
+    """Persist a fuse update in the session event stream."""
+    store = SessionStore(get_fusetap_dir(base_dir), state.session_id)
+    with store._locked() as (db, data):
+        if not data["tripped"] or state.tripped:
+            projection = dict(data.get("projection", {}), fuse=state.to_dict())
+            store._commit(db, data, "state", uuid.uuid4().hex, 0, projection=projection)
+    return store.db_path
 
 
-# --------------------------------------------------------------------------- #
-# Summary
-# --------------------------------------------------------------------------- #
+def reset_fuse_state(session_id, base_dir=None, now=None):
+    from .breaker import CircuitBreaker
+    if not events_path(session_id, base_dir).is_file():
+        raise FileNotFoundError(session_id)
+    return CircuitBreaker(session_id, base_dir=base_dir).reset(now)
+
 
 TOP_TURNS_LIMIT = 5
+
+
+def _logical_turns(events):
+    """Fold billed deltas without mutating ledger observations or repricing."""
+    turns = []
+    positions = {}
+    for ev in events:
+        if not ev.logical_id or ev.metering_status != "COMPLETE":
+            turns.append(ev)
+            continue
+        if ev.logical_id not in positions:
+            positions[ev.logical_id] = len(turns)
+            turns.append(ev)
+            continue
+        index = positions[ev.logical_id]
+        prior = turns[index]
+        nanos = round(prior.cost.total_cost * NANO) + round(ev.cost.total_cost * NANO)
+        cost = replace(prior.cost, total_cost=nanos / NANO,
+                       cache_savings=prior.cost.cache_savings + ev.cost.cache_savings)
+        turns[index] = replace(prior, cost=cost, usage=prior.usage + ev.usage,
+                               prefix_diff=prior.prefix_diff or ev.prefix_diff,
+                               alerts=prior.alerts + ev.alerts)
+    return turns
 
 
 def summarize_events(
     session_id: str, events: list[RequestEvent], fuse_state: FuseState | None = None
 ) -> SessionSummary:
     """Pure aggregation of ``events`` (+ optional fuse state) into a ``SessionSummary``."""
-    sid = sanitize_session_id(session_id)
+    sid = session_id
     summary = SessionSummary(session_id=sid, fuse_state=fuse_state)
     if events:
         stamps = [e.timestamp for e in events if e.timestamp]
@@ -243,17 +222,40 @@ def summarize_events(
             summary.ended_at = max(stamps)
             summary.duration_sec = max(0.0, summary.ended_at - summary.started_at)
 
+    confirmed = 0
     stop_loss_events = 0.0
+    counts = summary.counts
+    def count(key):
+        counts[key] = counts.get(key, 0) + 1
     turns: list[dict] = []
-    for idx, ev in enumerate(events):
+    for idx, ev in enumerate(_logical_turns(events)):
         summary.alerts.extend(ev.alerts)
         if ev.blocked:
             summary.blocked_count += 1
             stop_loss_events += ev.estimated_saved_usd
             continue
-        summary.request_count += 1
+        if ev.metering_status == "NOT_APPLICABLE":
+            if ev.status_code >= 400:
+                count("model_error")
+            elif ev.tool_phase == "finish":
+                count("tool_failed" if ev.error_signature else "tool_succeeded")
+            else:
+                count("tool_started")
+            continue
+        if ev.metering_status != "COMPLETE":
+            count("model_partial")
+            continue
+        count("model_error" if ev.status_code >= 400 else "model_complete")
+        if ev.cost.fallback:
+            count("fallback_price")
+        if ev.status_code < 400 and ev.metering_status == "COMPLETE":
+            summary.request_count += 1
+        if ev.prefix_diff:
+            summary.prefix_diffs.append(dict(ev.prefix_diff, turn=idx + 1, model=ev.model))
+            summary.wasted_tokens += ev.prefix_diff["wasted_tokens"]
+            summary.wasted_usd += ev.prefix_diff["wasted_usd"]
         u, c = ev.usage, ev.cost
-        summary.total_cost_usd += c.total_cost
+        confirmed += round(c.total_cost * NANO)
         summary.total_input_tokens += u.input_tokens
         summary.total_output_tokens += u.output_tokens
         summary.total_cache_read_tokens += u.cache_read_tokens
@@ -298,6 +300,7 @@ def summarize_events(
             }
         )
 
+    summary.total_cost_usd = confirmed / NANO
     prompt_total = (
         summary.total_input_tokens
         + summary.total_cache_read_tokens
@@ -320,11 +323,15 @@ def summarize_events(
 
 def summarize_session(session_id: str, base_dir: str | Path | None = None) -> SessionSummary:
     """Load a session's events + fuse state and aggregate them."""
-    return summarize_events(
-        session_id,
-        load_events(session_id, base_dir),
-        load_fuse_state(session_id, base_dir),
-    )
+    if not events_path(session_id, base_dir).is_file():
+        return SessionSummary(session_id=session_id)
+    state, rows = SessionStore(get_fusetap_dir(base_dir), session_id).view(diagnostics=True)
+    events = [RequestEvent.from_dict(row) for row in rows]
+    summary = summarize_events(session_id, events, projected_state(state))
+    # Monetary events can be committed without a model observation.
+    summary.total_cost_usd = state["confirmed"] / NANO
+    summary.storage = state["storage"]
+    return summary
 
 
 __all__ = [

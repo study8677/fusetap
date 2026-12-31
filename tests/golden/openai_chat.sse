@@ -1,0 +1,11 @@
+data: {"id":"chatcmpl_sample","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"lookup","arguments":""}},{"index":1,"id":"call_b","type":"function","function":{"name":"count","arguments":""}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl_sample","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"n\":"}},{"index":0,"function":{"arguments":"{\"city\":\"上"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl_sample","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"海\"}"}},{"index":1,"function":{"arguments":"2}"}}]},"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl_sample","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":null}
+
+data: {"id":"chatcmpl_sample","object":"chat.completion.chunk","model":"gpt-4o","choices":[],"usage":{"prompt_tokens":10240,"completion_tokens":40,"total_tokens":10280,"prompt_tokens_details":{"cached_tokens":8192}}}
+
+data: [DONE]
