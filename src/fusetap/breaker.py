@@ -33,13 +33,17 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
+from bisect import bisect_left, insort
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
+from fractions import Fraction
+from operator import itemgetter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .detector import CacheAvalancheDetector, LoopDetector, normalize_tool_calls
-from contextlib import contextmanager
-import uuid
 from .ledger import NANO, projected_state, get_fusetap_dir
 from .storage import SessionStore
 from .models import (
@@ -111,7 +115,8 @@ class CircuitBreaker:
         self.state.warn_only = self.config.warn_only
         self.loop_detector = LoopDetector(self.config.max_loop)
         self.cache_detector = CacheAvalancheDetector.from_config(self.config)
-        self._window: list[tuple[float, float, str]] = []  # timestamp, cost, logical id
+        self._unsettled: set[str] = set()
+        self._window: list[tuple[float, int, str]] = []  # timestamp, nanodollars, logical id
         # Older journal rows end at logical id. New rows include output and cache reads.
         self._recent = []
         self._budget_warned: bool = False
@@ -137,19 +142,53 @@ class CircuitBreaker:
     @property
     def rate_cap_usd(self) -> float:
         """Max spend allowed inside the sliding window (0 = disabled)."""
-        if self.config.max_rate_per_min <= 0 or self.config.rate_window_sec <= 0:
-            return 0.0
-        return self.config.max_rate_per_min * self.config.rate_window_sec / 60.0
+        return float(self._rate_cap_nanos() / NANO)
+
+    def _rate_cap_nanos(self) -> Fraction:
+        rate, span = self.config.max_rate_per_min, self.config.rate_window_sec
+        if rate <= 0 or span <= 0:
+            return Fraction(0)
+        return Fraction(str(rate)) * Fraction(str(span)) * NANO / 60
+
+    def _rate_windows(self, now: float) -> Iterator[tuple[int, int]]:
+        """Yield the window at now, then later event windows containing now.
+
+        A late charge can change each of these windows. Slide both boundaries
+        once, counting multiple deltas of a logical request as one request.
+        """
+        rows, span = self._window, self.config.rate_window_sec
+        # Compare expiry times directly. Subtracting a long span from the
+        # endpoint can round the inclusive lower bound past the first sample.
+        left = right = bisect_left(rows, now, key=lambda row: row[0] + span)
+        end = now
+        nanos = 0
+        counts = Counter()
+        while True:
+            while right < len(rows) and rows[right][0] <= end:
+                _, amount, key = rows[right]
+                nanos += amount
+                counts[key or right] += 1
+                right += 1
+            while left < right and rows[left][0] + span < end:
+                _, amount, key = rows[left]
+                nanos -= amount
+                request = key or left
+                counts[request] -= 1
+                if not counts[request]:
+                    del counts[request]
+                left += 1
+            yield nanos, len(counts)
+            if right < len(rows) and rows[right][0] <= now + span:
+                end = rows[right][0]
+            else:
+                return
 
     def window_cost(self, now: float | None = None) -> tuple[float, int]:
         """``(usd, request_count)`` inside the trailing rate window ending at ``now``."""
         with self._lock:
             now = time.time() if now is None else now
-            cutoff = now - self.config.rate_window_sec
-            self._window = [row for row in self._window if row[0] >= cutoff]
-            active = [row for row in self._window if row[0] <= now]
-            ids = {row[2] if len(row) > 2 and row[2] else i for i, row in enumerate(active)}
-            return sum(row[1] for row in active), len(ids)
+            nanos, count = next(self._rate_windows(now))
+            return nanos / NANO, count
 
     def burn_rate_per_min(self, now: float | None = None) -> float:
         """Current USD/min burn rate over the sliding window."""
@@ -175,7 +214,7 @@ class CircuitBreaker:
             state=self._snapshot(),
         )
 
-    def _evaluate_spend(self, now: float, estimated_cost: float = 0.0) -> tuple[FuseReason, str] | None:
+    def _evaluate_spend(self, now: float, *, new_charge: bool = False) -> tuple[FuseReason, str] | None:
         cfg = self.config
         total = self.state.total_cost_usd
         if cfg.max_cost > 0:
@@ -184,15 +223,17 @@ class CircuitBreaker:
                     FuseReason.BUDGET_EXCEEDED,
                     f"Session spend ${total:.4f} reached the ${cfg.max_cost:.2f} budget.",
                 )
-        cap = self.rate_cap_usd
+        cap = self._rate_cap_nanos()
         if cap > 0:
-            usd, n = self.window_cost(now)
-            if n >= 2 and usd > cap:
-                return (
-                    FuseReason.BURN_RATE_EXCEEDED,
-                    f"Burn rate ${usd:.4f} in the last {cfg.rate_window_sec:g}s exceeds "
-                    f"${cfg.max_rate_per_min:.2f}/min (cap ${cap:.4f}).",
-                )
+            for nanos, n in self._rate_windows(now):
+                if n >= 2 and nanos > cap:
+                    return (
+                        FuseReason.BURN_RATE_EXCEEDED,
+                        f"Burn rate ${nanos / NANO:.4f} in the last {cfg.rate_window_sec:g}s exceeds "
+                        f"${cfg.max_rate_per_min:.2f}/min (cap ${self.rate_cap_usd:.4f}).",
+                    )
+                if not new_charge:
+                    break
         return None
 
     def _trip(self, reason: FuseReason, message: str, now: float) -> AlertEvent:
@@ -218,9 +259,10 @@ class CircuitBreaker:
 
     def _restore(self, data):
         self.state = projected_state(data)
+        self._unsettled = set(data["unsettled"])
         self.state.warn_only = self.config.warn_only
         projection = data.get("projection", {})
-        self._window = projection.get("window", [])
+        self._window = sorted(data.get("rate_history", []), key=itemgetter(0))
         self._recent = projection.get("recent", [])
         self._budget_warned = projection.get("warned", False)
         self.loop_detector.reset()
@@ -258,7 +300,7 @@ class CircuitBreaker:
         store, db = self._writer
         def history(detector):
             return {k: v for k, v in vars(detector).items() if k.startswith("_")}
-        projection = dict(fuse=self.state.to_dict(), window=self._window, recent=self._recent,
+        projection = dict(fuse=self.state.to_dict(), recent=self._recent,
                           warned=self._budget_warned, loop=history(self.loop_detector),
                           cache=history(self.cache_detector))
         if event:
@@ -277,6 +319,7 @@ class CircuitBreaker:
         store._commit(db, self._tx, kind, op, amount, request_id,
                       projection=projection, **details)
         self.state = projected_state(self._tx)
+        self._unsettled = set(self._tx["unsettled"])
 
     def reserve(self, request_id, estimate, **checks):
         with self.transaction() as data:
@@ -297,29 +340,30 @@ class CircuitBreaker:
                 self.record_event(RequestEvent(request_id=key, metering_status="MISSING",
                                                status_code=0, termination="owner_lost"))
 
-    def _remember_cost(self, event: RequestEvent, cost: float, ts: float) -> None:
+    def _remember_cost(self, event: RequestEvent, cost: float) -> None:
         logical_id = event.logical_id
         output, reads = event.usage.output_tokens, event.usage.cache_read_tokens
-        if self.rate_cap_usd > 0:
-            self._window.append((ts, cost, logical_id))
-            self.window_cost(ts)
         if logical_id:
             for i, row in enumerate(self._recent):
                 if len(row) > 2 and row[2] == logical_id:
                     if len(row) >= 5:
                         output += row[3]
                         reads += row[4]
-                    self._recent[i] = (row[0], row[1] + cost, logical_id, output, reads)
+                    self._recent[i] = (row[0], max(0.0, row[1] + cost), logical_id, output, reads)
                     return
+        if cost < 0:
+            # A correction for a reset or evicted turn is not a new sample.
+            return
         self._recent.append((normalize_model_name(event.model), cost, logical_id, output, reads))
         if len(self._recent) > 50:
             del self._recent[: len(self._recent) - 50]
 
-    def _observe_detectors(self, event: RequestEvent, ts: float, result: str) -> list[AlertEvent]:
+    def _observe_detectors(self, event: RequestEvent, ts: float, result: str,
+                           completed_action=None) -> list[AlertEvent]:
         alerts: list[AlertEvent] = []
         loop_alert = self.loop_detector.observe(
             "" if result.startswith("ok:") else event.request_fingerprint,
-            event.tool_calls, event.error_signature, ts, result=result,
+            completed_action or event.tool_calls, event.error_signature, ts, result=result,
             phase=event.tool_phase, logical_id=event.logical_id
         )
         if loop_alert is not None:
@@ -374,7 +418,7 @@ class CircuitBreaker:
             now = time.time() if now is None else now
             alerts: list[AlertEvent] = []
             if not self.state.tripped:
-                hit = self._evaluate_spend(now, estimated_cost)
+                hit = self._evaluate_spend(now)
                 if hit is None:
                     loop_alert = self.loop_detector.peek(fingerprint, tool_calls, error_signature, now)
                     if loop_alert is not None:
@@ -400,7 +444,8 @@ class CircuitBreaker:
             return self._decision(alerts)
 
     def record_event(
-        self, event: RequestEvent, now: float | None = None, persist: bool = True, result: str = "", **details
+        self, event: RequestEvent, now: float | None = None, persist: bool = True, result: str = "",
+        *, completed_action=None, continuation=None, **details
     ) -> BreakerDecision:
         """Account a completed upstream request and update all fuses.
 
@@ -444,7 +489,8 @@ class CircuitBreaker:
             if event.request_id:
                 kind = ("request_completed" if event.metering_status in ("COMPLETE", "NOT_APPLICABLE")
                         else "request_interrupted")
-            elif event.usage.is_empty and event.source in ("hook", "watch"):
+            elif (event.source in ("hook", "watch") and not event.cost.total_cost
+                  and not any(event.usage.to_dict().values())):
                 event.metering_status = "NOT_APPLICABLE"
                 if event.tool_phase == "finish":
                     kind = "tool_finished"
@@ -454,20 +500,35 @@ class CircuitBreaker:
                 event.cost = CostBreakdown()
             elif not event.cost.pricing_model and not event.usage.is_empty:
                 event.cost = self.engine.calculate(event.model, event.usage)
-            cost = max(0.0, event.cost.total_cost)
-            self.state.total_cost_usd = (round(self.total_cost * NANO) + round(cost * NANO)) / NANO
-            if cost > 0:
-                self._remember_cost(event, cost, ts)
+            cost = event.cost.total_cost
+            if cost < 0 and not (event.logical_id and details.get("blocks")):
+                raise ValueError("negative cost without logical usage correction")
+            nanos = round(cost * NANO)
+            self.state.total_cost_usd = (round(self.total_cost * NANO) + nanos) / NANO
+            if cost:
+                self._remember_cost(event, cost)
+                if self.config.max_rate_per_min > 0 and self.config.rate_window_sec > 0:
+                    sample_ts = ts
+                    if cost < 0:
+                        # Apply a correction at the original charge, never as
+                        # a discount on unrelated requests after a reset.
+                        sample_ts = next((t for t, _, key in self._window if key == event.logical_id), None)
+                    if sample_ts is not None:
+                        sample = (sample_ts, nanos, event.logical_id)
+                        insort(self._window, sample, key=itemgetter(0))
+                        details["rate_sample"] = sample
 
             # A cumulative usage update is not a new tool attempt.
-            continuation = event.logical_id and self._tx and self._tx.get("logical", {}).get(event.logical_id)
-            alerts = [] if continuation and not event.tool_calls else self._observe_detectors(event, ts, result)
+            if continuation is None:
+                continuation = event.logical_id and self._tx and self._tx.get("logical", {}).get(event.logical_id)
+            alerts = [] if continuation and not event.tool_calls and not event.tool_phase else (
+                self._observe_detectors(event, ts, result, completed_action))
             warn = self._budget_warning(ts)
             if warn is not None:
                 alerts.append(warn)
 
             if not self.state.tripped:
-                hit = self._evaluate_spend(ts)
+                hit = self._evaluate_spend(ts, new_charge=cost > 0)
                 if hit is None:
                     loop = next((a for a in alerts if a.kind == "loop_detected"), None)
                     cache = next((a for a in alerts if a.kind == ALERT_CACHE_AVALANCHE), None)
@@ -482,6 +543,10 @@ class CircuitBreaker:
             self.state.updated_at = ts
             if persist:
                 self.commit(kind, event, **details)
+            elif kind == "request_interrupted":
+                self._unsettled.add(event.request_id)
+            elif kind == "request_completed":
+                self._unsettled.discard(event.request_id)
             return self._decision(alerts)
 
     def reserve_estimated(self, request_id, model, prompt, limit, **checks):
@@ -649,7 +714,8 @@ class CircuitBreaker:
                 "session_id": self.session_id,
                 "state": self.state.to_dict(),
                 "capability": self.state.capability,
-                "metering": "METERING DEGRADED" if self.state.unsettled_risk_usd else "COMPLETE",
+                "metering": ("METERING DEGRADED" if self._unsettled or self.state.unsettled_risk_usd
+                             else "COMPLETE"),
                 "config": self.config.to_dict(),
                 "window_cost_usd": usd,
                 "window_requests": n,

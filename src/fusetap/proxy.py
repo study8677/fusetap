@@ -15,7 +15,8 @@ import urllib.parse
 import uuid
 import zlib
 from contextlib import AsyncExitStack, contextmanager
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from http import HTTPStatus
 from typing import Any, Mapping
 
@@ -32,15 +33,15 @@ from .detector import (
 )
 from .ledger import NANO
 from .models import (
+    AlertEvent,
+    FuseReason,
     Provider,
     RequestEvent,
     UsageRecord,
-    extract_usage,
-    extract_usage_from_anthropic,
-    extract_usage_from_openai,
+    _UsageSnapshots,
 )
 from .prefix import PrefixMonitor
-from .pricing import infer_provider
+from .pricing import PER_MILLION, infer_provider
 from .storage import DatabaseBusyError
 
 #: Hop-by-hop headers (RFC 7230) that must never be forwarded across proxy hops.
@@ -153,11 +154,13 @@ def _resolve_upstream(config: ProxyConfig, provider: Provider) -> str:
     return config.openai_upstream
 
 
-def _parse_connection_tokens(headers: list[tuple[str, str]]) -> set[str]:
+def _parse_connection_tokens(headers) -> set[str]:
     """Extract extra hop-by-hop header names listed in ``Connection`` headers."""
     extra: set[str] = set()
     for name, value in headers:
         if name.lower() == "connection":
+            if isinstance(value, bytes):
+                value = value.decode("latin1")
             for token in value.split(","):
                 tok = token.strip().lower()
                 if tok:
@@ -175,12 +178,27 @@ def _decode(raw, encoding, limit=MAX_BODY, *, partial=False):
         return raw
     if encoding not in ("gzip", "deflate"):
         raise ValueError("unsupported encoding")
-    decoder = zlib.decompressobj(31 if encoding == "gzip" else 15)
+    if encoding == "gzip":
+        # A gzip file may contain multiple members. Bound both their combined
+        # output and the unused input copied by zlib at each member boundary.
+        data = bytearray()
+        decoder = zlib.decompressobj(31)
+        for pos in range(0, len(raw), 16384):
+            chunk = raw[pos:pos + 16384]
+            while chunk:
+                if decoder.eof:
+                    decoder = zlib.decompressobj(31)
+                data.extend(decoder.decompress(chunk, limit + 1 - len(data)))
+                if len(data) > limit:
+                    raise _PayloadTooLarge
+                chunk = decoder.unused_data
+        if not decoder.eof and not partial:
+            raise ValueError("invalid gzip encoding")
+        return data
+    decoder = zlib.decompressobj(15)
     try:
         data = decoder.decompress(raw, limit + 1)
     except zlib.error:
-        if encoding != "deflate":
-            raise
         decoder = zlib.decompressobj(-15)
         data = decoder.decompress(raw, limit + 1)
     if len(data) > limit:
@@ -331,17 +349,6 @@ def _extract_response_tool_calls(provider: Provider, data: Mapping[str, Any]) ->
 # --------------------------------------------------------------------------- #
 
 
-def _merge_google_usage(prev: UsageRecord, chunk: UsageRecord) -> UsageRecord:
-    """Merge cumulative Gemini counters before applying late cache and thought splits."""
-    prompt = max(prev.total_prompt_tokens, chunk.total_prompt_tokens)
-    candidates = max(prev.output_tokens - prev.reasoning_tokens,
-                     chunk.output_tokens - chunk.reasoning_tokens)
-    merged = prev.merge_max(chunk)
-    merged.input_tokens = prompt - merged.cache_read_tokens
-    merged.output_tokens = candidates + merged.reasoning_tokens
-    return merged
-
-
 class _SSEAccumulator:
     """Incrementally extracts model, usage, tool calls, and errors from SSE lines."""
 
@@ -350,9 +357,11 @@ class _SSEAccumulator:
         self.model = initial_model
         self.final_usage = False
         self.malformed = False
-        self.done = False
+        self.terminal = ""
+        self.message_open = False
+        self._first_line = True
         self._google_tools: list[str] = []
-        self.usage = UsageRecord()
+        self.snapshots = _UsageSnapshots(provider)
         self.error_signature: str = ""
 
         # Multi-line data buffer (for rare multi-line SSE data blocks)
@@ -366,8 +375,21 @@ class _SSEAccumulator:
         self._openai_resp_tools: dict[str, dict[str, Any]] = {}
         self._openai_resp_order: list[str] = []
 
+    @property
+    def usage(self):
+        return self.snapshots.usage
+
+    @property
+    def done(self):
+        return self.terminal == "[DONE]"
+
     def feed_line(self, raw_line: bytes) -> None:
         """Feed one raw SSE line (preserving incremental parsing)."""
+        if self.terminal:
+            return
+        if self._first_line:
+            raw_line = raw_line.removeprefix(b"\xef\xbb\xbf")
+            self._first_line = False
         try:
             line = raw_line.decode("utf-8").rstrip("\r\n")
         except UnicodeDecodeError:
@@ -388,16 +410,15 @@ class _SSEAccumulator:
             self._data_lines.append(payload)
 
     def flush(self) -> None:
-        """Flush any buffered multi-line SSE data on EOF."""
+        """EOF cannot dispatch an event without its blank line."""
         if self._data_lines:
-            joined = "\n".join(self._data_lines)
             self._data_lines.clear()
-            self._consume_data(joined)
+            self.malformed = True
 
     def _consume_data(self, data_str: str) -> None:
         stripped = data_str.strip()
         if stripped == "[DONE]":
-            self.done = True
+            self.terminal = stripped
             return
         if not stripped:
             return
@@ -416,24 +437,22 @@ class _SSEAccumulator:
             if obj.get("error"):
                 self.error_signature = compute_error_signature(error=obj["error"])
                 self.final_usage = False
-            if obj.get("usageMetadata"):
-                self.usage = _merge_google_usage(self.usage, extract_usage(self.provider, obj))
+            if self.snapshots.add(obj):
                 self.final_usage = not self.error_signature
             return
-        if ev_type == "message_delta" and obj.get("usage"):
-            self.final_usage = True
-        if ev_type in ("response.completed", "response.incomplete") or (
-                self.provider == Provider.OPENAI and obj.get("usage")):
-            self.final_usage = True
+        if ev_type == "message_stop" and self.provider == Provider.ANTHROPIC:
+            self.terminal = ev_type
+            self.message_open = False
+            return
 
         # --- Anthropic SSE events ---
         if ev_type == "message_start":
+            self.message_open = True
             msg = obj.get("message")
             if isinstance(msg, Mapping):
                 if msg.get("model"):
                     self.model = str(msg["model"])
-                if isinstance(msg.get("usage"), Mapping):
-                    self.usage = self.usage.merge_max(extract_usage_from_anthropic(obj))
+                self.snapshots.add(obj)
             return
 
         if ev_type == "content_block_start":
@@ -459,12 +478,15 @@ class _SSEAccumulator:
             return
 
         if ev_type == "message_delta":
-            if isinstance(obj.get("usage"), Mapping):
-                self.usage = self.usage.merge_max(extract_usage_from_anthropic(obj))
+            self.final_usage = self.snapshots.add(obj)
             return
 
         # --- OpenAI Responses API SSE events ---
         if isinstance(ev_type, str) and ev_type.startswith("response."):
+            if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+                self.terminal = ev_type
+            reported = self.snapshots.add(obj)
+            self.final_usage = reported and ev_type in ("response.completed", "response.incomplete")
             self._consume_responses_event(ev_type, obj)
             return
 
@@ -476,11 +498,8 @@ class _SSEAccumulator:
         # --- OpenAI Chat Completions SSE chunk ---
         if obj.get("model"):
             self.model = str(obj["model"])
-        if isinstance(obj.get("usage"), Mapping):
-            if self.provider is Provider.ANTHROPIC:
-                self.usage = self.usage.merge_max(extract_usage_from_anthropic(obj))
-            else:
-                self.usage = self.usage.merge_max(extract_usage_from_openai(obj))
+        if self.snapshots.add(obj) and self.provider == Provider.OPENAI:
+            self.final_usage = True
 
         choices = obj.get("choices")
         if isinstance(choices, list):
@@ -523,8 +542,6 @@ class _SSEAccumulator:
         if isinstance(resp_obj, Mapping):
             if resp_obj.get("model"):
                 self.model = str(resp_obj["model"])
-            if isinstance(resp_obj.get("usage"), Mapping):
-                self.usage = self.usage.merge_max(extract_usage_from_openai(obj))
             if ev_type == "response.failed" or isinstance(resp_obj.get("error"), Mapping):
                 self.error_signature = compute_error_signature(
                     error=resp_obj.get("error") or resp_obj
@@ -629,8 +646,32 @@ class _SSEAccumulator:
 # --------------------------------------------------------------------------- #
 
 
+@dataclass
+class _ProxyEvent(RequestEvent):
+    """Keep diagnostic evidence separate from counters fed to the breaker."""
+
+    partial_usage: UsageRecord | None = None
+    preflight_alerts: list[AlertEvent] = field(default_factory=list)
+
+    def to_dict(self):
+        row = super().to_dict()
+        if self.partial_usage is not None:
+            row["usage"] = self.partial_usage.to_dict()
+        if self.preflight_alerts:
+            # Settlement can rediscover a predicted loop, but the latch is
+            # already set so the corresponding trip is only in preflight.
+            def identity(alert):
+                return alert.kind, alert.details.get("dimension"), alert.details.get("signature")
+
+            seen = {identity(a) for a in self.preflight_alerts}
+            alerts = self.preflight_alerts + [a for a in self.alerts if identity(a) not in seen]
+            row["alerts"] = [a.to_dict() for a in alerts]
+        return row
+
+
 def _meter(event, raw, encoding, sse, complete, engine):
     """Inspect a bounded copy independently of downstream framing."""
+    event.metering_status = "MISSING"
     try:
         data = _decode(raw, encoding, partial=sse and not complete)
         final = True
@@ -638,16 +679,18 @@ def _meter(event, raw, encoding, sse, complete, engine):
             acc = _SSEAccumulator(event.provider, event.model)
             for line in data.splitlines():
                 acc.feed_line(line)
+                if acc.terminal:
+                    break
             event.tool_calls = acc.tool_calls()
-            event.model, event.usage = acc.model, acc.usage
+            event.model, snapshots = acc.model, acc.snapshots
             event.error_signature = acc.error_signature or event.error_signature
-            final = (acc.final_usage and not acc.malformed and not acc.error_signature
-                     and data.endswith((b"\n", b"\r")))
+            final = acc.final_usage and not (acc.message_open or acc.malformed or acc.error_signature)
             if event.endpoint in _OPENAI_CHAT_PATHS:
                 final = final and acc.done
             if not final and event.status_code < 400:
                 event.termination = "interrupted"
         else:
+            snapshots = _UsageSnapshots(event.provider)
             try:
                 payload = json.loads(data)
             except ValueError:
@@ -658,17 +701,14 @@ def _meter(event, raw, encoding, sse, complete, engine):
                 if not isinstance(obj, dict):
                     continue
                 event.model = str(obj.get("model") or event.model)
-                chunk = extract_usage(event.provider, obj)
-                if event.provider == Provider.GOOGLE:
-                    event.usage = _merge_google_usage(event.usage, chunk)
-                    if obj.get("error"):
-                        final = False
-                else:
-                    event.usage = event.usage.merge_max(chunk)
+                snapshots.add(obj)
+                if event.provider == Provider.GOOGLE and obj.get("error"):
+                    final = False
                 event.tool_calls.extend(_extract_response_tool_calls(event.provider, obj))
                 if event.status_code >= 400 or obj.get("error"):
                     event.error_signature = compute_error_signature(event.status_code, obj)
-        if not event.usage.is_empty:
+        event.usage = snapshots.usage
+        if snapshots.counters:
             # Reject impossible counters before they can overflow SQLite INTEGER
             # and roll back settlement, leaving a permanent in-flight reservation.
             cost = engine.calculate(event.model, event.usage)
@@ -711,6 +751,7 @@ class FuseTapProxyServer:
         self.monitor = PrefixMonitor(breaker.engine, breaker.config.cache_avalanche_min_tokens)
         self.tasks = set()
         self.thread = None
+        self._pending_loops = {}
         self._pending_settlements = []
         self._retry = None
 
@@ -751,6 +792,7 @@ class FuseTapProxyServer:
     async def _serve(self):
         self.loop = asyncio.get_running_loop()
         self._shutdown = asyncio.Event()
+        self._pending_loops.clear()
         self._pending_settlements.clear()
         self._retry = None
         cfg = self.config
@@ -924,6 +966,7 @@ class FuseTapProxyServer:
                 br.reset()
                 status = br.status()
             self.monitor.history.clear()
+            self._pending_loops.clear()
             return self._json(writer, conn, 200, status)
         elif method == "POST" and path == "/_fusetap/config":
             obj = json.loads(raw)
@@ -934,6 +977,33 @@ class FuseTapProxyServer:
         elif (method, path) != ("GET", "/_fusetap/status"):
             return self._json(writer, conn, 404, {})
         self._json(writer, conn, 200, br.status(refresh=True))
+
+    def _reserve(self, key, model, prompt, limit, fingerprint, error):
+        """Include live requests without advancing durable completion history."""
+        br = self.breaker
+        with br.transaction() as state:
+            alerts = []
+            if self._pending_loops and br.loop_detector.threshold and not br.tripped:
+                detector = deepcopy(br.loop_detector)
+                for request_id, (fp, err) in self._pending_loops.items():
+                    if request_id in state["reserved"]:
+                        detector.observe(fp, error_signature=err)
+                now = time.time()
+                loop = detector.peek(fingerprint, error_signature=error, timestamp=now)
+                if loop:
+                    alerts = [loop, br._trip(FuseReason.LOOP_DETECTED, loop.message, now)]
+                    br.commit("fuse_tripped")
+                # The prospective detector already checked the full sequence.
+                decision = br.reserve_estimated(key, model, prompt, limit)
+                decision.alerts.extend(alerts)
+            else:
+                decision = br.reserve_estimated(key, model, prompt, limit,
+                                                fingerprint=fingerprint, error_signature=error)
+        # The exclusive session owner runs all admissions on one event loop.
+        # No await separates this update from the successful reservation.
+        if decision.allowed:
+            self._pending_loops[key] = fingerprint, error
+        return decision
 
     async def _dispatch(self, request, raw, writer, conn):
         method, target = request.method.decode(), request.target.decode()
@@ -995,24 +1065,29 @@ class FuseTapProxyServer:
             self.protected += 1
             agent = short_hash(headers.get("x-fusetap-agent", ""))
             self._flush_settlements()
-            decision = br.reserve_estimated(key, model, len(data) // 3 + 1, limit,
-                                            fingerprint=loop_fp, error_signature=err)
+            decision = self._reserve(key, model, len(data) // 3 + 1, limit, loop_fp, err)
             if not decision.allowed:
                 br.record_blocked(provider, model, path, decision, stream, fp)
                 response = br.build_429_response()
                 reason = decision.reason.value
+                if provider == Provider.GOOGLE:
+                    response["error"].update(code=429, status="RESOURCE_EXHAUSTED")
                 if not decision.tripped:
                     response["error"].update(reason=reason, message=decision.message,
                                              suggested_actions=["Reduce request size or increase budget."])
                 return self._json(writer, conn, 429, response, [
                     ("x-should-retry", "false"), ("x-fusetap-reason", reason),
                     ("x-fusetap-tripped", str(decision.tripped).lower())])
-            event = RequestEvent(request_id=key, session_id=br.session_id, provider=provider,
-                                 model=model, endpoint=path,
-                                 request_fingerprint=fp, streaming=stream, error_signature=err,
-                                 status_code=502, metering_status="MISSING",
-                                 agent_key=provider.value + ":" + agent + ":")
-        await self._relay(method, url, items, raw, event, body, writer, conn, result, limit)
+            event = _ProxyEvent(request_id=key, session_id=br.session_id, provider=provider,
+                                model=model, endpoint=path, preflight_alerts=decision.alerts,
+                                request_fingerprint=fp, streaming=stream, error_signature=err,
+                                status_code=502, metering_status="MISSING",
+                                agent_key=provider.value + ":" + agent + ":")
+        try:
+            await self._relay(method, url, items, raw, event, body, writer, conn, result, limit)
+        finally:
+            if event:
+                self._pending_loops.pop(event.request_id, None)
 
     async def _relay(self, method, url, items, raw, event, body, writer, conn, result, limit):
         h = self.h11
@@ -1028,7 +1103,8 @@ class FuseTapProxyServer:
                 if event and sse:
                     event.streaming = True
                 encoding = response.headers.get("content-encoding", "")
-                fields = _end_to_end(response.headers.multi_items()) + [("connection", "close")]
+                fields = _end_to_end([(k.decode("ascii"), v) for k, v in response.headers.raw])
+                fields.append(("connection", "close"))
                 head = h.Response(status_code=response.status_code, headers=fields)
                 # Flush SSE headers immediately. For JSON, keep the option to
                 # report a gateway error until the first body bytes arrive.
@@ -1081,7 +1157,13 @@ class FuseTapProxyServer:
                 risk = 0
                 if event.metering_status not in ("COMPLETE", "NOT_APPLICABLE"):
                     output = min(limit or BURST_OUTPUT_TOKENS, BURST_OUTPUT_TOKENS)
-                    risk = round(br.engine.estimate_cost(event.model, 0, output) * NANO)
+                    price = br.engine.get_pricing(event.model, prompt_tokens=event.usage.total_prompt_tokens)
+                    multiplier = br.engine.effective_multiplier(event.model)
+                    risk = round(output * price.output * (multiplier / PER_MILLION) * NANO)
+                    if not event.usage.is_empty:
+                        observed = br.engine.calculate(event.model, event.usage)
+                        risk = max(risk, round(observed.total_cost * NANO))
+                        event = replace(event, partial_usage=event.usage, usage=UsageRecord())
                 self._pending_settlements.append((event, result, risk))
                 try:
                     self._flush_settlements()

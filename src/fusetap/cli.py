@@ -225,16 +225,21 @@ def _cmd_run(args):
                     except subprocess.TimeoutExpired:
                         pass
             finally:
-                # Helpers can outlive the group leader after a shutdown signal.
-                if grouped and (signals or child.poll() is None):
+                # Helpers can outlive the group leader even on a normal exit.
+                if grouped:
                     with suppress(ProcessLookupError):
                         os.killpg(child.pid, signal.SIGKILL)
                 elif child.poll() is None:
                     child.kill()
                 code = child.wait()
-    if not server.protected:
-        server.log("警告：未确认代理接管，未观察到受保护的模型请求。")
-    server.log(render_receipt(summarize_session(sid, args.home), base_dir=args.home))
+    try:
+        if not server.protected:
+            server.log("警告：未确认代理接管，未观察到受保护的模型请求。")
+        server.log(render_receipt(summarize_session(sid, args.home), base_dir=args.home))
+    except Exception as exc:
+        # Reporting is best effort once the child has exited.
+        with suppress(OSError, ValueError):
+            print(f"fusetap run: could not report final receipt: {exc}", file=sys.stderr)
     if code < 0:
         # Preserve POSIX signal termination after flushing the receipt.
         if -code not in (signal.SIGKILL, signal.SIGSTOP):

@@ -17,6 +17,7 @@ Conventions
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any, Mapping
@@ -39,10 +40,10 @@ def _as_int(value: Any) -> int:
         return 0
     try:
         return max(0, int(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         try:
             return max(0, int(float(value)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
 
@@ -133,6 +134,9 @@ class UsageRecord:
     cache_creation_tokens: int = 0
     cache_write_1h_tokens: int = 0
     reasoning_tokens: int = 0
+    # Disjoint subsets of cache_creation_tokens, like Anthropic's 1h writes.
+    cache_write_30m_tokens: int = 0
+    cache_write_12h_tokens: int = 0
 
     @property
     def total_prompt_tokens(self) -> int:
@@ -164,6 +168,8 @@ class UsageRecord:
             cache_creation_tokens=self.cache_creation_tokens + other.cache_creation_tokens,
             cache_write_1h_tokens=self.cache_write_1h_tokens + other.cache_write_1h_tokens,
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
+            cache_write_30m_tokens=self.cache_write_30m_tokens + other.cache_write_30m_tokens,
+            cache_write_12h_tokens=self.cache_write_12h_tokens + other.cache_write_12h_tokens,
         )
 
     def merge_max(self, other: "UsageRecord") -> "UsageRecord":
@@ -176,6 +182,8 @@ class UsageRecord:
             cache_creation_tokens=max(self.cache_creation_tokens, other.cache_creation_tokens),
             cache_write_1h_tokens=max(self.cache_write_1h_tokens, other.cache_write_1h_tokens),
             reasoning_tokens=max(self.reasoning_tokens, other.reasoning_tokens),
+            cache_write_30m_tokens=max(self.cache_write_30m_tokens, other.cache_write_30m_tokens),
+            cache_write_12h_tokens=max(self.cache_write_12h_tokens, other.cache_write_12h_tokens),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -186,6 +194,8 @@ class UsageRecord:
             "cache_creation_tokens": self.cache_creation_tokens,
             "cache_write_1h_tokens": self.cache_write_1h_tokens,
             "reasoning_tokens": self.reasoning_tokens,
+            "cache_write_30m_tokens": self.cache_write_30m_tokens,
+            "cache_write_12h_tokens": self.cache_write_12h_tokens,
         }
 
     @classmethod
@@ -198,7 +208,12 @@ class UsageRecord:
             cache_creation_tokens=_as_int(data.get("cache_creation_tokens")),
             cache_write_1h_tokens=_as_int(data.get("cache_write_1h_tokens")),
             reasoning_tokens=_as_int(data.get("reasoning_tokens")),
+            cache_write_30m_tokens=_as_int(data.get("cache_write_30m_tokens")),
+            cache_write_12h_tokens=_as_int(data.get("cache_write_12h_tokens")),
         )
+
+
+_USAGE_KEYS = ("usage", "usageMetadata", "usage_metadata")
 
 
 def _unwrap_usage(data: Any, *wrappers: str) -> Mapping[str, Any]:
@@ -207,14 +222,14 @@ def _unwrap_usage(data: Any, *wrappers: str) -> Mapping[str, Any]:
         return {}
     for w in wrappers:
         inner = data.get(w)
-        if isinstance(inner, Mapping) and ("usage" in inner or "usageMetadata" in inner):
+        if isinstance(inner, Mapping) and any(key in inner for key in _USAGE_KEYS):
             data = inner
             break
-    for key in ("usage", "usageMetadata", "usage_metadata"):
+    for key in _USAGE_KEYS:
         inner = data.get(key)
         if isinstance(inner, Mapping):
             return inner
-    return data
+    return {} if any(key in data for key in _USAGE_KEYS) else data
 
 
 def extract_usage_from_anthropic(data: Mapping[str, Any] | None) -> UsageRecord:
@@ -253,8 +268,14 @@ def extract_usage_from_openai(data: Mapping[str, Any] | None) -> UsageRecord:
     OpenAI reports prompt tokens INCLUDING cached ones; the cached count is
     subtracted so that ``input_tokens`` is uncached (never negative).
     """
-    u = _unwrap_usage(data, "response")
+    try:
+        return _openai_usage(_unwrap_usage(data, "response"))
+    except ValueError:
+        # Tolerant transcript extraction cannot substantiate these counters.
+        return UsageRecord()
 
+
+def _openai_usage(u: Mapping[str, Any]) -> UsageRecord:
     if "prompt_tokens" in u:
         prompt = _as_int(u.get("prompt_tokens"))
         output = _as_int(u.get("completion_tokens", u.get("output_tokens")))
@@ -275,9 +296,15 @@ def extract_usage_from_openai(data: Mapping[str, Any] | None) -> UsageRecord:
             cached = val
             break
 
-    cache_creation = _as_int(u.get("cache_creation_input_tokens"))
-    if cache_creation == 0:
-        cache_creation = _as_int(_get(u, "prompt_tokens_details", "cache_write_tokens"))
+    details = u.get("input_tokens_details") or u.get("prompt_tokens_details")
+    writes = _get(details, "cache_write_tokens_details")
+    short = _as_int(_get(writes, "ttl_30m_tokens"))
+    long = _as_int(_get(writes, "ttl_12h_tokens"))
+    cache_creation = (_as_int(_get(details, "cache_write_tokens"))
+                      or short + long or _as_int(u.get("cache_creation_input_tokens")))
+    if (writes and _get(details, "cache_write_tokens") is not None
+            and short + long != _as_int(details["cache_write_tokens"])):
+        raise ValueError("inconsistent cache write lifetimes")
 
     reasoning = 0
     for path in (
@@ -291,37 +318,133 @@ def extract_usage_from_openai(data: Mapping[str, Any] | None) -> UsageRecord:
             break
 
     uncached = prompt - cached - cache_creation
-    if uncached < 0:
-        # The prompt count evidently EXCLUDES cached tokens (some relays forward
-        # Anthropic semantics under OpenAI field names) -> it is already uncached.
+    relay = "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u
+    native = details or u.get("cached_input_tokens") or u.get("prompt_cache_hit_tokens")
+    if uncached < 0 and relay and not native:
+        # Only explicit Anthropic relay counters can be exclusive of the prompt.
         uncached = prompt
+    elif uncached < 0:
+        raise ValueError("cache tokens exceed prompt")
+    if reasoning > output:
+        raise ValueError("reasoning tokens exceed output")
+    if "total_tokens" in u and _as_int(u["total_tokens"]) != uncached + cached + cache_creation + output:
+        raise ValueError("inconsistent total tokens")
     return UsageRecord(
         input_tokens=uncached,
         output_tokens=output,
         cache_read_tokens=cached,
         cache_creation_tokens=cache_creation,
         reasoning_tokens=reasoning,
+        cache_write_30m_tokens=short,
+        cache_write_12h_tokens=long,
     )
 
 
 def extract_usage_from_google(data: Mapping[str, Any] | None) -> UsageRecord:
     """Extract usage from a Gemini ``generateContent`` payload (``usageMetadata``).
 
-    ``promptTokenCount`` includes ``cachedContentTokenCount``; thinking tokens
-    (``thoughtsTokenCount``) are billed as output and added to ``output_tokens``.
+    ``promptTokenCount`` includes cached tokens. Tool-use prompts are additional
+    input, and thinking tokens are additional output.
     """
     u = _unwrap_usage(data, "response")
     prompt = _as_int(u.get("promptTokenCount", u.get("prompt_token_count")))
     cached = _as_int(u.get("cachedContentTokenCount", u.get("cached_content_token_count")))
+    tools = _as_int(u.get("toolUsePromptTokenCount", u.get("tool_use_prompt_token_count")))
     candidates = _as_int(u.get("candidatesTokenCount", u.get("candidates_token_count")))
     thoughts = _as_int(u.get("thoughtsTokenCount", u.get("thoughts_token_count")))
     return UsageRecord(
-        input_tokens=max(0, prompt - cached),
+        input_tokens=max(0, prompt - cached) + tools,
         output_tokens=candidates + thoughts,
         cache_read_tokens=cached,
         cache_creation_tokens=0,
         reasoning_tokens=thoughts,
     )
+
+
+# Only accumulate known counters. An empty usage container, or metadata such
+# as a service tier, is not evidence that the provider billed zero tokens.
+_WRITE_TTLS = {"ttl_30m_tokens": None, "ttl_12h_tokens": None}
+_INPUT_DETAILS = {"cached_tokens": None, "cache_write_tokens": None,
+                  "cache_write_tokens_details": _WRITE_TTLS}
+_OUTPUT_DETAILS = {"reasoning_tokens": None}
+_ANTHROPIC_COUNTERS = {
+    "input_tokens": None, "output_tokens": None, "cache_read_input_tokens": None,
+    "cache_creation_input_tokens": None,
+    "cache_creation": {"ephemeral_5m_input_tokens": None, "ephemeral_1h_input_tokens": None},
+}
+_OPENAI_COUNTERS = {
+    "input_tokens": None, "output_tokens": None, "prompt_tokens": None, "completion_tokens": None,
+    "cached_input_tokens": None, "prompt_cache_hit_tokens": None, "reasoning_output_tokens": None,
+    "cache_read_input_tokens": None, "cache_creation_input_tokens": None,
+    "input_tokens_details": _INPUT_DETAILS, "prompt_tokens_details": _INPUT_DETAILS,
+    "output_tokens_details": _OUTPUT_DETAILS, "completion_tokens_details": _OUTPUT_DETAILS,
+}
+_GOOGLE_ALIASES = {
+    "prompt_token_count": "promptTokenCount", "cached_content_token_count": "cachedContentTokenCount",
+    "tool_use_prompt_token_count": "toolUsePromptTokenCount", "candidates_token_count": "candidatesTokenCount",
+    "thoughts_token_count": "thoughtsTokenCount",
+}
+_GOOGLE_COUNTERS = dict.fromkeys(_GOOGLE_ALIASES.values())
+
+
+def _merge_counters(previous, incoming, schema):
+    merged = previous.copy()
+    for key, child in schema.items():
+        if key not in incoming:
+            continue
+        value = incoming[key]
+        if child is None:
+            if type(value) is not int or value < 0:
+                raise ValueError(f"invalid usage counter {key}")
+            merged[key] = max(previous.get(key, 0), value)
+        elif value is not None:
+            if not isinstance(value, Mapping):
+                raise ValueError(f"invalid usage details {key}")
+            nested = _merge_counters(previous.get(key, {}), value, child)
+            if nested:
+                merged[key] = nested
+    return merged
+
+
+class _UsageSnapshots:
+    """Merge cumulative provider counters before splitting inclusive totals."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.counters = {}
+        self.usage = UsageRecord()
+
+    def add(self, obj) -> bool:
+        raw = _unwrap_usage(obj, "message" if self.provider == Provider.ANTHROPIC else "response")
+        if self.provider == Provider.GOOGLE:
+            raw = {_GOOGLE_ALIASES.get(k, k): v for k, v in raw.items()}
+            schema = _GOOGLE_COUNTERS
+        elif self.provider == Provider.ANTHROPIC:
+            schema = _ANTHROPIC_COUNTERS
+        else:
+            schema = _OPENAI_COUNTERS
+        if raw.keys().isdisjoint(schema):
+            return False
+        merged = _merge_counters(self.counters, raw, schema)
+        if not merged:
+            return False
+        if self.provider == Provider.OPENAI:
+            # Test subsets against this frame's own totals when present, even
+            # if an earlier snapshot reported a larger cumulative number.
+            if self.counters and raw.keys() & {"prompt_tokens_details", "input_tokens_details",
+                                               "completion_tokens_details", "output_tokens_details"}:
+                _openai_usage({**self.counters, **raw})
+            usage = _openai_usage(merged)
+            if usage.is_empty and merged.keys().isdisjoint((
+                    "prompt_tokens", "input_tokens", "completion_tokens", "output_tokens")):
+                return False
+        else:
+            usage = extract_usage(self.provider, merged)
+        for key in ("total_tokens", "totalTokenCount", "total_token_count"):
+            if key in raw and (type(raw[key]) is not int or raw[key] != usage.total_tokens):
+                raise ValueError(f"inconsistent {key}")
+        self.counters, self.usage = merged, usage
+        return True
 
 
 def extract_usage(provider: Provider | str, data: Mapping[str, Any] | None) -> UsageRecord:
@@ -526,6 +649,13 @@ class RequestEvent:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RequestEvent":
         block_reason = data.get("block_reason")
+        usage = UsageRecord.from_dict(data.get("usage"))
+        # A late cache split transfers previously counted input to reads or
+        # writes. Only logical deltas can contain this signed component.
+        if data.get("logical_id") and data.get("usage"):
+            delta = data["usage"].get("input_tokens")
+            if type(delta) is int and -usage.total_prompt_tokens <= delta < 0:
+                usage.input_tokens = delta
         return cls(
             prefix_diff=dict(data.get("prefix_diff", {})),
             request_id=data.get("request_id", ""),
@@ -544,7 +674,7 @@ class RequestEvent:
             status_code=_as_int(data.get("status_code", 200)),
             streaming=bool(data.get("streaming", False)),
             latency_ms=_as_float(data.get("latency_ms")),
-            usage=UsageRecord.from_dict(data.get("usage")),
+            usage=usage,
             cost=CostBreakdown.from_dict(data.get("cost")),
             request_fingerprint=str(data.get("request_fingerprint", "") or ""),
             tool_calls=[str(t) for t in (data.get("tool_calls") or [])],
@@ -648,16 +778,29 @@ class FuseState:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "FuseState":
+        # A journal without any fuse projection supplies {}. A supplied state
+        # must carry its latch and reset metadata explicitly (also used by RPC).
+        if not isinstance(data, Mapping):
+            raise ValueError("expected a fuse state object")
+        if not data:
+            return cls(session_id="")
         tripped_at = data.get("tripped_at")
         last_reset_at = data.get("last_reset_at")
+        count = data.get("reset_count")
+        if (not isinstance(data.get("session_id"), str) or type(data.get("tripped")) is not bool
+                or type(count) is not int or count < 0 or "last_reset_at" not in data
+                or (last_reset_at is None) != (count == 0)
+                or (last_reset_at is not None and (type(last_reset_at) not in (float, int)
+                                                   or not 0 <= last_reset_at < math.inf))):
+            raise ValueError("invalid fuse latch or reset metadata")
         updated_at = data.get("updated_at")
         return cls(
             in_flight_usd=data.get("in_flight_usd", 0.0),
             unsettled_risk_usd=data.get("unsettled_risk_usd", 0.0),
             capability=data.get("capability", "OBSERVING"),
             cache_cause=data.get("cache_cause", ""),
-            session_id=str(data.get("session_id", "")),
-            tripped=bool(data.get("tripped", False)),
+            session_id=data["session_id"],
+            tripped=data["tripped"],
             reason=_reason_or_none(data.get("reason")),
             message=data.get("message"),
             tripped_at=_as_float(tripped_at) if tripped_at is not None else None,
@@ -665,8 +808,8 @@ class FuseState:
             total_cost_usd=_as_float(data.get("total_cost_usd")),
             blocked_count=_as_int(data.get("blocked_count")),
             estimated_stop_loss_usd=_as_float(data.get("estimated_stop_loss_usd")),
-            reset_count=_as_int(data.get("reset_count")),
-            last_reset_at=_as_float(last_reset_at) if last_reset_at is not None else None,
+            reset_count=count,
+            last_reset_at=last_reset_at,
             updated_at=_as_float(updated_at) if updated_at is not None else None,
         )
 

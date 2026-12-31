@@ -170,8 +170,9 @@ def save_fuse_state(state, base_dir=None):
     """Persist a fuse update in the session event stream."""
     store = SessionStore(get_fusetap_dir(base_dir), state.session_id)
     with store._locked() as (db, data):
-        projection = dict(data.get("projection", {}), fuse=state.to_dict())
-        store._commit(db, data, "state", uuid.uuid4().hex, 0, projection=projection)
+        if not data["tripped"] or state.tripped:
+            projection = dict(data.get("projection", {}), fuse=state.to_dict())
+            store._commit(db, data, "state", uuid.uuid4().hex, 0, projection=projection)
     return store.db_path
 
 
@@ -327,6 +328,8 @@ def summarize_session(session_id: str, base_dir: str | Path | None = None) -> Se
     state, rows = SessionStore(get_fusetap_dir(base_dir), session_id).view(diagnostics=True)
     events = [RequestEvent.from_dict(row) for row in rows]
     summary = summarize_events(session_id, events, projected_state(state))
+    # Monetary events can be committed without a model observation.
+    summary.total_cost_usd = state["confirmed"] / NANO
     summary.storage = state["storage"]
     return summary
 

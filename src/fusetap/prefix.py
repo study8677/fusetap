@@ -53,11 +53,11 @@ def _system_blocks(body, messages):
         if isinstance(value, dict) and "parts" in value:
             value = value["parts"]
         for block in _items(value):
-            yield field, block
-    for msg in messages:
+            yield field, block, -1
+    for index, msg in enumerate(messages):
         if _role(msg) in ("system", "developer"):
             for block in _items(msg.get("content")):
-                yield msg["role"], block
+                yield msg["role"], block, index
 
 
 def _block(source, block, remaining):
@@ -110,16 +110,14 @@ class _Snapshot:
         tools = body.get("tools") or []
         blocks = []
         remaining = MAX_CHARS
-        for source, block in islice(_system_blocks(body, messages), MAX_BLOCKS):
+        for source, block, index in islice(_system_blocks(body, messages), MAX_BLOCKS):
             signature = _block(source, block, remaining)
             remaining -= len(signature[2])
-            blocks.append(signature)
+            blocks.append((*signature, index))
         history = []
         for index, msg in enumerate(messages[:MAX_MESSAGES]):
-            role = _role(msg)
-            if role not in ("system", "developer"):
-                history.append((index, role, _digest(stable_json(msg))))
-        ttl = 3600 if _hour_cache([body.get("system"), messages, tools]) else 300
+            history.append((index, _role(msg), _digest(stable_json(msg))))
+        ttl = 3600 if _hour_cache([body, body.get("system"), messages, tools]) else 300
         entries = list(islice(_tools(tools), MAX_TOOLS + 1))
         return cls(blocks, _digest(stable_json(tools)), None if len(entries) > MAX_TOOLS else dict(entries),
                    history, reads, timestamp, ttl)
@@ -129,7 +127,9 @@ def _changes(old, new):
     changes = {}
     empty = ("-", 0, ())
     for i, (a, b) in enumerate(zip_longest(old.blocks, new.blocks, fillvalue=empty)):
-        if a == b:
+        if a is empty and b[3] >= len(old.messages):
+            break  # A system/developer message appended after the old prefix.
+        if a[:3] == b[:3]:
             continue
         info = dict(block_index=i, old_hash=a[0], new_hash=b[0], old_chars=a[1], new_chars=b[1])
         for j, (left, right) in enumerate(zip_longest(a[2], b[2])):
@@ -158,7 +158,7 @@ def _changes(old, new):
     for a, b in zip_longest(old.messages, new.messages):
         if a is None:  # An append preserves the entire observed history.
             break
-        if b is None or a[1:] != b[1:]:
+        if a != b:
             changes["messages"] = dict(index=a[0], old_role=a[1], new_role=b[1] if b else "-",
                                        old_hash=a[2], new_hash=b[2] if b else "-")
             break
@@ -213,9 +213,10 @@ class PrefixMonitor:
         if cause:
             missed = missed_cache_tokens(old.reads, event.usage) if old else 0
             engine = self.engine or get_default_engine()
+            waste = engine.cache_miss_cost(event.model, missed, prompt_tokens=event.usage.total_prompt_tokens)
             event.prefix_diff = dict(cause=cause, tag=f"[CAUSE: {cause}]", elapsed_sec=elapsed,
                                      confidence="medium" if changes else "low",
-                                     wasted_tokens=missed, wasted_usd=engine.cache_miss_cost(event.model, missed),
+                                     wasted_tokens=missed, wasted_usd=waste,
                                      wasted_usd_basis=WASTED_USD_BASIS,
                                      price_fallback=engine.resolve(event.model)[2], **changes)
         return cause

@@ -14,13 +14,15 @@ Supported JSONL log formats (auto-detected per line):
 from __future__ import annotations
 
 import glob as globlib
+import hashlib
 import json
+import math
 import os
 import re
 import sys
-import hashlib
 import threading
 import time
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,9 +33,12 @@ from .detector import (
     compute_error_signature,
     compute_request_fingerprint,
     normalize_tool_calls,
+    normalize_tool_data,
+    normalize_tool_text,
     short_hash,
 )
 from .ledger import (
+    NANO,
     get_sessions_dir,
     load_events,
     summarize_session,
@@ -53,6 +58,7 @@ from .models import (
     RequestEvent,
     SessionSummary,
     UsageRecord,
+    _UsageSnapshots,
     extract_usage,
     extract_usage_from_anthropic,
     extract_usage_from_google,
@@ -63,6 +69,8 @@ from .pricing import PricingEngine, calculate_cost, infer_provider, normalize_mo
 
 _EXIT_CODE_RE = re.compile(r"(?i)\bexit\s+code:\s*([1-9]\d*)")
 _GLOB_CHARS = frozenset("*?[")
+_MAX_HOOK_BYTES = 16 * 1024 * 1024
+_ANCHOR_BYTES = 4096
 
 _PRE_HOOK_EVENTS = frozenset(
     {"pretooluse", "pre_tool_use", "before_tool_call", "pre_tool", "tool_call"}
@@ -130,18 +138,25 @@ def _extract_session_id(data: Mapping[str, Any], default: str = "") -> str:
     for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return val
     payload = data.get("payload")
     if isinstance(payload, Mapping):
         if data.get("type") == "session_meta" and isinstance(payload.get("id"), str):
-            val = payload["id"].strip()
-            if val:
+            val = payload["id"]
+            if val.strip():
                 return val
         for key in ("session_id", "sessionId"):
             val = payload.get(key)
             if isinstance(val, str) and val.strip():
-                return val.strip()
+                return val
     return default
+
+
+def _status_code(data):
+    value = data.get("status_code")
+    if isinstance(value, str) and re.fullmatch(r"[1-5][0-9]{2}", value.strip()):
+        return int(value)
+    return value if type(value) is int and 100 <= value <= 599 else 200
 
 
 def _request_body(data):
@@ -411,17 +426,38 @@ def _extract_generic_usage(
     return UsageRecord(), provider
 
 
-def _usage_diff(cur: UsageRecord, prev: UsageRecord | None) -> UsageRecord:
-    if prev is None:
-        return cur
-    return UsageRecord(
-        input_tokens=max(0, cur.input_tokens - prev.input_tokens),
-        output_tokens=max(0, cur.output_tokens - prev.output_tokens),
-        cache_read_tokens=max(0, cur.cache_read_tokens - prev.cache_read_tokens),
-        cache_creation_tokens=max(0, cur.cache_creation_tokens - prev.cache_creation_tokens),
-        cache_write_1h_tokens=max(0, cur.cache_write_1h_tokens - prev.cache_write_1h_tokens),
-        reasoning_tokens=max(0, cur.reasoning_tokens - prev.reasoning_tokens),
-    )
+def _usage_diff(cur: UsageRecord, prev: UsageRecord) -> UsageRecord:
+    return UsageRecord(**{key: count - getattr(prev, key) for key, count in cur.to_dict().items()})
+
+
+def _codex_delta(info, previous):
+    """Advance each cumulative counter only once, even on partial or stale rows."""
+    previous = previous or UsageRecord()
+    raw = info["total_token_usage"]
+    current = extract_usage_from_openai(raw)
+    last = extract_usage_from_openai(info.get("last_token_usage"))
+    delta = _counter_advance(current, previous)
+    if "cached_input_tokens" not in raw and not current.cache_read_tokens:
+        delta.cache_read_tokens = min(delta.input_tokens, last.cache_read_tokens)
+        delta.input_tokens -= delta.cache_read_tokens
+    if "reasoning_output_tokens" not in raw and not current.reasoning_tokens:
+        delta.reasoning_tokens = min(delta.output_tokens, last.reasoning_tokens)
+    return delta, previous + delta
+
+
+def _counter_advance(current, previous):
+    """Only newly observed volume can be billed across a counter boundary."""
+    prompt = max(current.total_prompt_tokens - previous.total_prompt_tokens, 0)
+    output = max(current.output_tokens - previous.output_tokens, 0)
+    writes = min(prompt, max(current.cache_creation_tokens - previous.cache_creation_tokens, 0))
+    reads = min(prompt - writes, max(current.cache_read_tokens - previous.cache_read_tokens, 0))
+    reasoning = min(output, max(current.reasoning_tokens - previous.reasoning_tokens, 0))
+    delta = UsageRecord(prompt - reads - writes, output, reads, writes, reasoning_tokens=reasoning)
+    for field in ("cache_write_1h_tokens", "cache_write_30m_tokens", "cache_write_12h_tokens"):
+        count = min(writes, max(getattr(current, field) - getattr(previous, field), 0))
+        setattr(delta, field, count)
+        writes -= count
+    return delta
 
 
 def _merge_unique(first: list[str], second: list[str]) -> list[str]:
@@ -513,13 +549,12 @@ def _parse_json_object(
 
             if isinstance(info, Mapping):
                 if isinstance(info.get("total_token_usage"), Mapping):
-                    total_usage_rec = extract_usage_from_openai(info["total_token_usage"])
-                if isinstance(info.get("last_token_usage"), Mapping):
+                    usage, total_usage_rec = _codex_delta(info, prev_codex_total)
+                    used_total_only = True
+                elif isinstance(info.get("last_token_usage"), Mapping):
                     usage_dict = info["last_token_usage"]
                 elif isinstance(info.get("usage"), Mapping):
                     usage_dict = info["usage"]
-                elif total_usage_rec is not None:
-                    used_total_only = True
             elif isinstance(payload.get("usage"), Mapping):
                 usage_dict = payload["usage"]
             elif "input_tokens" in payload or "output_tokens" in payload:
@@ -527,9 +562,7 @@ def _parse_json_object(
 
             if usage_dict is not None:
                 usage = extract_usage_from_openai(usage_dict)
-            elif used_total_only and total_usage_rec is not None:
-                usage = _usage_diff(total_usage_rec, prev_codex_total)
-            else:
+            elif not used_total_only:
                 return _ParsedLine(
                     model=model,
                     provider=infer_provider(eff_model) if eff_model else Provider.OPENAI,
@@ -709,7 +742,7 @@ def _parse_json_object(
             tcalls = _extract_tool_calls_from_mapping(data)
 
         err_sig: str | None = None
-        status_code = int(data.get("status_code") or 200)
+        status_code = _status_code(data)
         if data.get("isApiErrorMessage") or data.get("error"):
             err_sig = compute_error_signature(
                 status_code=status_code if status_code >= 400 else None,
@@ -805,8 +838,7 @@ def _parse_json_object(
         if isinstance(inner, Mapping):
             tcalls = _merge_unique(tcalls, _extract_tool_calls_from_mapping(inner))
 
-    status_code_raw = data.get("status_code")
-    status_code = int(status_code_raw) if isinstance(status_code_raw, int) else 200
+    status_code = _status_code(data)
     err_obj = data.get("error") or data.get("error_message")
     err_sig = (
         compute_error_signature(
@@ -823,9 +855,10 @@ def _parse_json_object(
     fp = str(data.get("request_fingerprint") or "")
     if not fp:
         conv: Any = None
+        body = _request_body(data)
         for key in ("messages", "input", "contents", "prompt", "content"):
-            if key in data:
-                conv = data[key]
+            if key in body:
+                conv = body[key]
                 break
         if conv is not None or tcalls:
             fp = compute_request_fingerprint(eff_model, conv, tool_calls=tcalls)
@@ -834,7 +867,9 @@ def _parse_json_object(
     latency_raw = data.get("latency_ms", data.get("duration_ms", 0.0))
     try:
         latency_ms = float(latency_raw) if latency_raw is not None else 0.0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        latency_ms = 0.0
+    if not math.isfinite(latency_ms):
         latency_ms = 0.0
 
     ev = RequestEvent(
@@ -889,17 +924,15 @@ def parse_log_line(
         return None
     try:
         data = json.loads(s)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(data, Mapping):
         return None
-    parsed = _parse_json_object(
-        data,
-        default_session_id=default_session_id,
-        source=source,
-        engine=engine,
-    )
-    return parsed.event
+    try:
+        return _parse_json_object(data, default_session_id=default_session_id,
+                                  source=source, engine=engine).event
+    except (ValueError, OverflowError, RecursionError):
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -930,22 +963,31 @@ class LogStreamParser:
         self.session_id: str = default_session_id
         self.source: str = source
         self.engine: PricingEngine | None = engine
+        self._default_model = default_model
+        self._contexts = {}
+        self._turns = {}
+        self._pending_actions = {}
         self.model: str = default_model
         self.provider: Provider = infer_provider(default_model) if default_model else Provider.UNKNOWN
         self._pending_tool_calls: list[str] = []
         self._pending_error_signature: str | None = None
         self._pending_timestamp: float = 0.0
         self._pending_provider: Provider = Provider.UNKNOWN
-        self._prev_codex_total: UsageRecord | None = None
+        self._codex_totals: dict[str, UsageRecord] = {}
+        self._message_id = ""
         self._monitor = PrefixMonitor(engine, min_tokens)
 
     def reset(self) -> None:
         """Clear pending line correlation buffers (e.g. after file truncation)."""
+        self._contexts.clear()
+        self._turns.clear()
+        self._pending_actions.clear()
         self._pending_tool_calls.clear()
         self._pending_error_signature = None
         self._pending_timestamp = 0.0
         self._pending_provider = Provider.UNKNOWN
-        self._prev_codex_total = None
+        self._codex_totals.clear()
+        self._message_id = ""
         self._monitor.history.clear()
 
     def parse_line(self, line: str, *, monitor_prefix=True) -> RequestEvent | None:
@@ -957,23 +999,100 @@ class LogStreamParser:
             return None
         try:
             data = json.loads(s)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
         if not isinstance(data, Mapping):
             return None
 
+        try:
+            event, details, _ = self._parse_turn(data, self._turns, {}, 0, monitor_prefix)
+            if details:
+                self._turns[details["logical"]] = details["blocks"]
+            return event
+        except (ValueError, OverflowError, RecursionError) as exc:
+            warnings.warn(f"Skipping invalid transcript row: {exc}")
+            return None
+
+    def _context(self):
+        return dict(model=self.model, provider=self.provider.value,
+                    _pending_tool_calls=list(self._pending_tool_calls),
+                    _pending_actions=dict(self._pending_actions),
+                    _pending_error_signature=self._pending_error_signature,
+                    _pending_timestamp=self._pending_timestamp,
+                    _pending_provider=self._pending_provider.value,
+                    _message_id=self._message_id,
+                    _codex_totals={k: u.to_dict() for k, u in self._codex_totals.items()})
+
+    def _load_context(self, sid, context):
+        self.session_id = sid
+        self.model = context.get("model", self._default_model)
+        self.provider = Provider(context.get("provider", infer_provider(self.model)))
+        self._pending_tool_calls = list(context.get("_pending_tool_calls", []))
+        self._pending_actions = dict(context.get("_pending_actions", {}))
+        self._pending_error_signature = context.get("_pending_error_signature")
+        self._pending_timestamp = context.get("_pending_timestamp", 0.0)
+        self._pending_provider = Provider(context.get("_pending_provider"))
+        self._message_id = context.get("_message_id", "")
+        self._codex_totals = _context_totals(context)
+
+    def _parse_turn(self, data, turns, aliases, epoch, monitor_prefix=False):
+        sid = _extract_session_id(data, self.session_id)
+        if sid != self.session_id:
+            self._contexts[self.session_id] = self._context()
+            self._load_context(sid, self._contexts.pop(sid, {}))
+
+        identity = _turn_id(data, sid)
+        if data.get("type") == "message_start":
+            self._message_id = identity
+        elif data.get("type") == "message_delta" and not identity:
+            identity = self._message_id
+        elif data.get("type") == "message_stop":
+            self._message_id = ""
+
+        calls = {**self._pending_actions, **_tool_ids(data)}
+        logical = aliases.get(identity, identity)
+        if calls and not logical:
+            logical = _call_key(sid, next(iter(calls)))
+        old = turns.get(logical, {})
+        if logical:
+            data, counters, provisional = _provider_snapshot(data, old)
+            if old.get("model"):
+                data = dict(data, model=old["model"])
+        continuation = "tools" in old or "usage" in old
+        event = self._parse_row(data, monitor_prefix=monitor_prefix and not continuation)
+        if not event or not logical:
+            return event, {}, False
+        if provisional:
+            blocks = dict(old, model=event.model, counters=counters,
+                          pending_tools=_merge_unique(old.get("pending_tools", []), event.tool_calls))
+            event = None
+        else:
+            event, blocks = _reduce_turn(event, logical, old, self.engine, counters)
+        details = dict(logical=logical, blocks=blocks)
+        if identity and logical != identity:
+            details["turn_alias"] = identity
+        if calls:
+            details["tool_links"] = {
+                cid: dict(action=action, epoch=epoch, logical=logical)
+                for cid, action in calls.items()
+            }
+        return event, details, continuation
+
+    def _parse_row(self, data, *, monitor_prefix):
+        payload = data.get("payload")
+        info = payload.get("info") if isinstance(payload, dict) else None
+        generation = info.get("counter_generation") if isinstance(info, dict) else None
+        counter = json.dumps(generation) if isinstance(generation, (str, int)) else ""
         parsed = _parse_json_object(
             data,
             default_session_id=self.session_id or self.default_session_id,
             source=self.source,
             engine=self.engine,
             fallback_model=self.model,
-            prev_codex_total=self._prev_codex_total,
+            prev_codex_total=self._codex_totals.get(counter),
         )
 
         # Update rolling context state
-        if parsed.session_id and (not self.session_id or parsed.session_id != self.default_session_id):
-            self.session_id = parsed.session_id
         if parsed.model:
             self.model = parsed.model
             inferred = infer_provider(parsed.model)
@@ -982,11 +1101,12 @@ class LogStreamParser:
         elif parsed.provider is not Provider.UNKNOWN and self.provider is Provider.UNKNOWN:
             self.provider = parsed.provider
         if parsed.codex_total_usage is not None:
-            self._prev_codex_total = parsed.codex_total_usage
+            self._codex_totals[counter] = parsed.codex_total_usage
 
         # Split-line partial records (e.g. Codex function_call / Claude tool_result error)
         if parsed.is_partial:
             if parsed.tool_calls:
+                self._pending_actions.update(_tool_ids(data))
                 self._pending_tool_calls = _merge_unique(self._pending_tool_calls, parsed.tool_calls)
             if parsed.error_signature:
                 self._pending_error_signature = parsed.error_signature
@@ -1015,6 +1135,7 @@ class LogStreamParser:
         if self._pending_tool_calls:
             ev.tool_calls = _merge_unique(self._pending_tool_calls, ev.tool_calls)
             self._pending_tool_calls.clear()
+            self._pending_actions.clear()
 
         if self._pending_error_signature and not ev.error_signature:
             ev.error_signature = self._pending_error_signature
@@ -1045,6 +1166,7 @@ class LogStreamParser:
         if not self._pending_tool_calls and not self._pending_error_signature:
             return None
         tcalls = list(self._pending_tool_calls)
+        self._pending_actions.clear()
         err_sig = self._pending_error_signature
         ts = self._pending_timestamp
         prov = (
@@ -1086,7 +1208,7 @@ def _format_status_line(
         clock = datetime.fromtimestamp(time.time()).strftime("%H:%M:%S")
     model = event.model or "unknown"
     delta = event.cost.total_cost
-    total = breaker.state.total_cost_usd
+    total = decision.state.total_cost_usd
     cache_pct = f"{event.usage.cache_hit_ratio:.0%}" if event.usage.total_prompt_tokens > 0 else "-"
 
     tags: list[str] = []
@@ -1173,37 +1295,12 @@ def scan_jsonl_file(
         sid = session_id or _peek_file_session_id(file_path) or file_path.stem
         breaker = CircuitBreaker(sid, config=config, base_dir=base_dir)
 
-    if persist:
-        pairs = _ingest(file_path, breaker, "watch")
-        for ev, decision in pairs:
-            _emit_status(status_stream, ev, decision, breaker)
-        return summarize_session(breaker.session_id, breaker.base_dir), [ev for ev, _ in pairs]
-
-    parser = LogStreamParser(
-        default_session_id=breaker.session_id,
-        source="watch",
-        engine=breaker.engine,
-        min_tokens=breaker.config.cache_avalanche_min_tokens,
-    )
-    events: list[RequestEvent] = []
-
-    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            ev = parser.parse_line(line)
-            if ev is None:
-                continue
-            decision = breaker.record_event(ev, persist=persist)
-            events.append(ev)
-            _emit_status(status_stream, ev, decision, breaker)
-
-    if not events:
-        tail_ev = parser.flush()
-        if tail_ev is not None:
-            decision = breaker.record_event(tail_ev, persist=persist)
-            events.append(tail_ev)
-            _emit_status(status_stream, tail_ev, decision, breaker)
-
-    summary = summarize_events(breaker.session_id, events, fuse_state=breaker.state)
+    pairs = _ingest(file_path, breaker, "watch", persist=persist)
+    events = [ev for ev, _ in pairs]
+    for ev, decision in pairs:
+        _emit_status(status_stream, ev, decision, breaker)
+    summary = (summarize_session(breaker.session_id, breaker.base_dir) if persist else
+               summarize_events(breaker.session_id, events, fuse_state=breaker.state))
     return summary, events
 
 
@@ -1277,71 +1374,269 @@ def _warm_sibling(cursors, source, offsets, event, model):
                                    if key != source and isinstance(cursor, dict))
 
 
-def _ingest(path, breaker, source, baseline=False, filter_session=False):
-    """Commit each complete line with its parser context and observation."""
-    pairs = []
-    path = Path(path).expanduser()
-    if not path.is_file() or path.resolve().is_relative_to(get_sessions_dir(breaker.base_dir).resolve()):
-        return pairs
-    with breaker.transaction() as state, path.open("rb") as log:
-        stat = os.fstat(log.fileno())
-        key = f"log:{stat.st_dev}:{stat.st_ino}"
-        cursor = state["cursors"].get(key, {})
-        if cursor.get("offset", 0) > stat.st_size:
-            cursor = {}
-        log.seek(cursor.get("offset", 0))
-        contexts = cursor.get("contexts", {})
-        # Rebuild fingerprints from the log. Only positions, group identifiers
-        # and normalized per-turn cache reads survive a poll or hook process.
-        offsets = cursor.get("prefix_offsets", {})
-        monitor = PrefixMonitor(breaker.engine, breaker.config.cache_avalanche_min_tokens)
-        pending = set(offsets)
-        sid = cursor.get("sid", breaker.session_id)
+def _turn_id(row, sid):
+    """Match provider identities, never prompt content or a polling HTTP request."""
+    response = row.get("response")
+    response = response if isinstance(response, dict) else row
+    rid = response.get("id")
+    request = row.get("requestId") or row.get("request_id")
+    msg = row.get("message")
+    mid = msg.get("id") if isinstance(msg, dict) else None
+    kind = row.get("type")
+    if rid and (response.get("object") == "response" or str(rid).startswith("resp_")
+                or str(kind).startswith("response.")):
+        identity = [sid, "openai.response", rid]
+    elif kind == "assistant" and mid:
+        # Keep existing Claude checkpoint keys compatible with older journals.
+        identity = [sid, mid, request]
+    elif kind in ("message_start", "message_delta", "message_stop"):
+        request = request or mid or row.get("message_id")
+        if not request:
+            return ""
+        identity = [sid, "anthropic.message", request]
+    elif "usageMetadata" in response or "usage_metadata" in response:
+        request = response.get("responseId") or response.get("response_id") or request
+        if not request:
+            return ""
+        identity = [sid, "google.response", request]
+    elif request and kind not in ("event_msg", "response_item"):
+        identity = [sid, "request", request]
+    else:
+        return ""
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _tool_ids(row):
+    """Return explicit action IDs and normalized signatures, without raw arguments."""
+    msg = row.get("message") or row.get("response") or row.get("payload") or row
+    if not isinstance(msg, dict):
+        return {}
+    calls = {}
+    if msg.get("type") in ("function_call", "custom_tool_call") and msg.get("call_id"):
+        calls[str(msg["call_id"])] = normalize_tool_calls(msg)
+    for field in ("content", "output", "tool_calls"):
+        items = msg.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or item.get("type") not in (
+                    "tool_use", "function", "function_call", "custom_tool_call"):
+                continue
+            cid = item.get("call_id") or item.get("id")
+            if cid:
+                calls[str(cid)] = normalize_tool_calls(item)
+    return calls
+
+
+def _pending_turns(log, sid, state, source_session):
+    """Find hooks that arrived before their transcript.
+
+    Claude can put the usage on a text block *before* the tool ID. Inspect
+    only the unread suffix and only when a callback is awaiting correlation.
+    """
+    pending = {cid: link["logical"] for cid, link in state.get("tool_links", {}).items()
+               if link.get("pending")}
+    matches = {}
+    if not pending:
+        return matches
+    start = log.tell()
+    try:
         for line in log:
             if not line.endswith(b"\n"):
                 break
             try:
                 row = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            sid = _extract_session_id(row, sid)
+            if sid != source_session:
+                continue
+            for cid in _tool_ids(row):
+                if cid in pending and (key := _turn_id(row, sid)):
+                    matches[key] = pending.pop(cid)
+            if not pending:
+                break
+    finally:
+        log.seek(start)
+    return matches
+
+
+def _cost_diff(current, previous):
+    delta = current.to_dict()
+    for field in ("input_cost", "output_cost", "cache_read_cost", "cache_write_cost", "cache_savings"):
+        delta[field] -= getattr(previous, field)
+    delta["total_cost"] = (round(current.total_cost * NANO) - round(previous.total_cost * NANO)) / NANO
+    return CostBreakdown(**delta)
+
+
+def _provider_snapshot(row, old):
+    """Normalize inclusive prompt counters before extracting usage.
+
+    A frame containing just the cache split cannot be parsed in isolation.
+    Keep only whitelisted counters while an explicit stream is in progress.
+    """
+    nested = isinstance(row.get("response"), dict)
+    response = row["response"] if nested else row
+    if "usageMetadata" in response or "usage_metadata" in response:
+        provider, field = Provider.GOOGLE, "usageMetadata"
+        candidates = response.get("candidates")
+        pending = bool(isinstance(candidates, list) and candidates and not any(
+            c.get("finishReason") or c.get("finish_reason") for c in candidates if isinstance(c, dict)))
+    elif (response.get("object") == "response" or str(response.get("id")).startswith("resp_")
+          or str(row.get("type")).startswith("response.")):
+        provider, field = Provider.OPENAI, "usage"
+        pending = response.get("status") in ("queued", "in_progress")
+    else:
+        return row, {}, False
+    snapshots = _UsageSnapshots(provider)
+    snapshots.counters = old.get("counters", {})
+    if not snapshots.add(response):
+        return row, snapshots.counters, pending
+    response = dict(response, **{field: snapshots.counters})
+    row = dict(row, response=response) if nested else response
+    return dict(row, provider=provider.value), snapshots.counters, pending
+
+
+def _reduce_turn(event, logical, old, engine, counters):
+    """Fold one logical request into its cumulative snapshot and its billed delta."""
+    event.logical_id = logical
+    previous = old.get("tools", [])
+    prior = event.usage if old.get("charged") else UsageRecord.from_dict(old.get("usage"))
+    cumulative = event.usage if counters and not event.usage.is_empty else prior.merge_max(event.usage)
+    blocks = dict(usage=cumulative.to_dict())
+    if counters:
+        blocks["counters"] = counters
+    if "baseline" in old:
+        # --from-end saw these counters but never paid for them. A later
+        # cache split may only adjust the portion billed since that boundary.
+        blocks["baseline"] = old["baseline"]
+        skipped = UsageRecord.from_dict(old["baseline"])
+        prior = _counter_advance(prior, skipped)
+        cumulative = _counter_advance(cumulative, skipped)
+    event.model = old.get("model") or event.model
+    paid = (CostBreakdown.from_dict(old["cost"]) if "cost" in old
+            else calculate_cost(event.model, prior, engine=engine))
+    cost = paid if cumulative == prior else calculate_cost(event.model, cumulative, engine=engine)
+    event.usage = _usage_diff(cumulative, prior)
+    event.cost = _cost_diff(cost, paid)
+    tools = _merge_unique(old.get("pending_tools", []), event.tool_calls)
+    event.tool_calls = [t for t in tools if t not in previous]
+    blocks.update(tools=previous + event.tool_calls, cost=cost.to_dict(), model=event.model)
+    if not (event.tool_calls or any(event.usage.to_dict().values()) or event.cost.total_cost
+            or event.error_signature):
+        event = None
+    return event, blocks
+
+
+def _cursor_matches(log, cursor, size):
+    """A file can be truncated and regrow past the old offset between polls."""
+    end = cursor.get("offset", 0)
+    if end > size:
+        return False
+    if "anchor" in cursor:
+        head, tail = _cursor_edges(log, end)
+        return hashlib.sha256(head + tail).hexdigest() == cursor["anchor"]
+    return True
+
+
+def _cursor_edges(log, end):
+    """Sample the beginning and the committed boundary, leaving the file at end."""
+    length = min(end, _ANCHOR_BYTES)
+    log.seek(0)
+    head = log.read(length)
+    log.seek(end - length)
+    return head, log.read(length)
+
+
+def _context_totals(context):
+    if context.get("_prev_codex_total"):  # Pre-generation cursor.
+        return {"": UsageRecord.from_dict(context["_prev_codex_total"])}
+    return {k: UsageRecord.from_dict(u) for k, u in context.get("_codex_totals", {}).items()}
+
+
+def _codex_baselines(cursors):
+    """A continuing session can move to a different inode (or back again)."""
+    totals = {}
+    for cursor in cursors.values():
+        if not isinstance(cursor, dict):
+            continue
+        for sid, context in cursor.get("contexts", {}).items():
+            for key, usage in _context_totals(context).items():
+                session = totals.setdefault(sid, {})
+                if key not in session or usage.total_tokens > session[key].total_tokens:
+                    session[key] = usage
+    return totals
+
+
+def _ingest(path, breaker, source, baseline=False, filter_session=False, *, persist=True):
+    """Commit complete lines with their parser context and logical usage."""
+    pairs = []
+    path = Path(path).expanduser()
+    if not path.is_file() or path.resolve().is_relative_to(get_sessions_dir(breaker.base_dir).resolve()):
+        return pairs
+    with breaker.transaction(persist) as state, path.open("rb") as log:
+        if not persist:
+            state = {"cursors": {}, "logical": {}}
+        stat = os.fstat(log.fileno())
+        key = f"log:{stat.st_dev}:{stat.st_ino}"
+        cursor = state["cursors"].get(key, {})
+        totals = _codex_baselines(state["cursors"])
+        if not _cursor_matches(log, cursor, stat.st_size):
+            cursor = dict(offset=0, contexts={
+                sid: {"_codex_totals": {k: u.to_dict() for k, u in session.items()}}
+                for sid, session in totals.items()
+            })
+            breaker.commit("cursor", source=key, cursor=cursor)
+        head, tail = _cursor_edges(log, cursor.get("offset", 0))
+        contexts = cursor.get("contexts", {})
+        offsets = cursor.get("prefix_offsets", {})
+        monitor = PrefixMonitor(breaker.engine, breaker.config.cache_avalanche_min_tokens)
+        pending = set(offsets)
+        source_session = filter_session if isinstance(filter_session, str) else breaker.session_id
+        sid = cursor.get("sid", source_session)
+        aliases = _pending_turns(log, sid, state, source_session)
+        aliases.update(state.get("turn_aliases", {}))
+        parser = LogStreamParser(default_session_id=sid, source=source, engine=breaker.engine)
+        for line in log:
+            if persist and not line.endswith(b"\n"):
+                break
+            end = log.tell()
+            if len(head) < _ANCHOR_BYTES:
+                head += line[:_ANCHOR_BYTES - len(head)]
+            tail = (tail + line[-_ANCHOR_BYTES:])[-_ANCHOR_BYTES:]
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(row, dict) or _is_fusetap_event_dict(row) or "schema_version" in row and "checksum" in row:
                 continue
             sid = _extract_session_id(row, sid)
-            if filter_session and sid != breaker.session_id:
+            if filter_session and sid != source_session:
                 continue
-            parser = LogStreamParser(default_session_id=sid, source=source, engine=breaker.engine)
-            for name, value in contexts.get(sid, {}).items():
-                if name == "_prev_codex_total" and value:
-                    value = UsageRecord.from_dict(value)
-                elif name in ("provider", "_pending_provider"):
-                    value = Provider(value)
-                setattr(parser, name, value)
-            ev = parser.parse_line(line.decode("utf8", "replace"), monitor_prefix=False)
-            contexts[sid] = {k: v.to_dict() if isinstance(v, UsageRecord) else v
-                             for k, v in vars(parser).items() if k not in ("engine", "source", "_monitor")}
-            end = log.tell()
             details = dict(source=key, cursor=dict(offset=end, sid=sid, contexts=contexts,
-                                                   prefix_offsets=offsets))
-            msg = row.get("message")
-            continuation = False
-            if ev and isinstance(msg, dict) and msg.get("id") and row.get("requestId"):
-                identity = json.dumps([sid, msg["id"], row["requestId"]])
-                logical = hashlib.sha256(identity.encode()).hexdigest()
-                old = state.get("logical", {}).get(logical, {})
-                ev.logical_id = logical
-                previous = old.get("tools", [])
-                # Legacy checkpoints only know whether the block was charged.
-                prior = ev.usage if old.get("charged") else UsageRecord.from_dict(old.get("usage"))
-                continuation = bool(prior.total_prompt_tokens)
-                cumulative = prior.merge_max(ev.usage)
-                ev.usage, ev.cost = _usage_diff(cumulative, prior), CostBreakdown()
-                ev.tool_calls = [t for t in ev.tool_calls if t not in previous]
-                details.update(logical=logical, blocks={
-                    "tools": previous + ev.tool_calls,
-                    "usage": cumulative.to_dict(),
-                })
-                if not ev.tool_calls and ev.usage.is_empty:
-                    ev = None
+                           anchor=hashlib.sha256(head + tail).hexdigest(), prefix_offsets=offsets))
+            context = contexts.get(sid, {})
+            parser._load_context(sid, context)
+            if sid in totals:
+                parser._codex_totals = totals[sid].copy()
+            try:
+                ev, update, continuation = parser._parse_turn(
+                    row, state.get("logical", {}), aliases, breaker.state.reset_count)
+                details.update(update)
+                if ev and not 0 <= abs(ev.cost.total_cost * NANO) < 2**63:
+                    raise ValueError("cost outside ledger range")
+            except (ValueError, OverflowError, RecursionError) as exc:
+                # Only parsing/pricing failures are recoverable. Journal and
+                # breaker errors must still roll back the entire transaction.
+                warnings.warn(f"Skipping invalid transcript row ending at {end}: {exc}")
+                if persist:
+                    breaker.commit("cursor", source=key, cursor=details["cursor"])
+                continue
+            contexts[sid] = parser._context()
+            if parser._codex_totals:
+                totals[sid] = parser._codex_totals
             body = _request_body(row)
             if ev and not continuation and monitor.eligible(ev):
                 model = normalize_model_name(ev.model)
@@ -1365,10 +1660,45 @@ def _ingest(path, breaker, source, baseline=False, filter_session=False):
                 else:
                     monitor.forget(ev)
             if ev and not baseline:
-                pairs.append((ev, breaker.record_event(ev, **details)))
-            else:
+                decision = breaker.record_event(ev, persist=persist, continuation=continuation, **details)
+                pairs.append((ev, decision))
+            elif persist:
+                if baseline and "usage" in details.get("blocks", {}):
+                    blocks = details["blocks"]
+                    blocks["baseline"] = blocks["usage"]
+                    blocks["cost"] = CostBreakdown().to_dict()
                 breaker.commit("cursor", **details)
+            if not persist and update:
+                state["logical"][update["logical"]] = update["blocks"]
+        if not persist and not pairs:
+            for sid, context in contexts.items():
+                parser._load_context(sid, context)
+                if ev := parser.flush():
+                    pairs.append((ev, breaker.record_event(ev, persist=False)))
     return pairs
+
+
+def _discover_sessions(path, session_id, previous, stat):
+    if session_id:
+        return dict(ids={session_id}, offset=stat.st_size, modified=stat.st_mtime_ns)
+    ids = set(previous.get("ids", ()))
+    with path.open("rb") as log:
+        # Even a larger file may have replaced the prefix we already scanned.
+        offset = previous.get("offset", 0) if _cursor_matches(log, previous, stat.st_size) else 0
+        log.seek(offset)
+        for line in log:
+            if not line.endswith(b"\n"):
+                break
+            offset = log.tell()
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(row, dict) and (sid := _extract_session_id(row)):
+                ids.add(sid)
+        head, tail = _cursor_edges(log, offset)
+    return dict(ids=ids or {path.stem}, offset=offset, modified=stat.st_mtime_ns,
+                anchor=hashlib.sha256(head + tail).hexdigest())
 
 
 def watch_paths(
@@ -1400,41 +1730,34 @@ def watch_paths(
             for path in _discover_jsonl_files(path_list):
                 if path.is_relative_to(get_sessions_dir(base_dir).resolve()):
                     continue
-                stat = path.stat()
-                generation = (stat.st_dev, stat.st_ino)
-                offset, ids = discovered.get(generation, (0, set()))
-                if stat.st_size < offset:
-                    offset, ids = 0, set()
-                if offset == stat.st_size and ids:
+                try:
+                    stat = path.stat()
+                    generation = (stat.st_dev, stat.st_ino)
+                    previous = discovered.get(generation, {})
+                    if previous.get("offset") == stat.st_size and stat.st_mtime_ns == previous["modified"]:
+                        continue
+                    current = _discover_sessions(path, session_id, previous, stat)
+                except FileNotFoundError:
+                    if not follow:
+                        raise
                     continue
-                if session_id:
-                    ids = {session_id}
-                    offset = stat.st_size
-                else:
-                    with path.open("rb") as log:
-                        log.seek(offset)
-                        for line in log:
-                            if not line.endswith(b"\n"):
-                                break
-                            offset = log.tell()
-                            try:
-                                row = json.loads(line)
-                            except ValueError:
-                                continue
-                            if isinstance(row, dict) and (sid := _extract_session_id(row)):
-                                ids.add(sid)
-                    if not ids:
-                        ids.add(path.stem)
-                discovered[generation] = offset, ids
-                for sid in sorted(ids):
+                for sid in sorted(current["ids"]):
                     if sid not in breakers:
                         breakers[sid] = CircuitBreaker(sid, config, base_dir)
                     br = breakers[sid]
-                    for event, decision in _ingest(path, br, "watch", first and from_end,
-                                                   not session_id and len(ids) > 1):
+                    try:
+                        pairs = _ingest(path, br, "watch", first and from_end, not session_id)
+                    except FileNotFoundError as exc:
+                        if not follow or exc.filename and Path(exc.filename) != path:
+                            raise
+                        break
+                    for event, decision in pairs:
                         _emit_status(status_stream, event, decision, br)
                         if on_event:
                             on_event(event, decision)
+                else:
+                    # A failed open/read must not mark this generation consumed.
+                    discovered[generation] = current
             first = False
             if not follow or stop.wait(poll_interval):
                 break
@@ -1475,8 +1798,9 @@ def _extract_hook_error_signature(payload: Mapping[str, Any], is_post_failure: b
     if not err_obj:
         resp = payload.get("tool_response") or payload.get("toolResponse") or payload.get("output")
         if isinstance(resp, Mapping):
-            if resp.get("is_error") is True or resp.get("isError") is True or resp.get("error"):
-                err_obj = resp.get("error") or resp.get("stderr") or resp.get("content") or resp
+            if is_post_failure or resp.get("is_error") is True or resp.get("isError") is True or resp.get("error"):
+                err_obj = (resp.get("error") or resp.get("stderr") or resp.get("content")
+                           or resp.get("output") or resp)
             else:
                 exit_code = resp.get("exit_code", resp.get("exitCode"))
                 if isinstance(exit_code, int) and exit_code != 0:
@@ -1484,10 +1808,19 @@ def _extract_hook_error_signature(payload: Mapping[str, Any], is_post_failure: b
         elif is_post_failure and resp:
             err_obj = resp
     if not err_obj and is_post_failure:
-        err_obj = payload.get("tool_name") or "tool_failure"
+        err_obj = payload.get("stderr") or payload.get("content") or payload.get("tool_name") or "tool_failure"
     if not err_obj:
         return None
     return compute_error_signature(error=err_obj)
+
+
+def _hook_result(data, error):
+    if error:
+        return "result:" + error
+    response = data.get("tool_response", data.get("toolResponse", data.get("output", "")))
+    normalized = (normalize_tool_data(response) if isinstance(response, Mapping)
+                  else normalize_tool_text(str(response)))
+    return "ok:" + short_hash(normalized)
 
 
 def _format_hook_system_message(alerts: list[AlertEvent], breaker: CircuitBreaker) -> str:
@@ -1574,6 +1907,27 @@ def _hook_name(data):
     )
 
 
+def _call_key(sid, call_id):
+    return hashlib.sha256(json.dumps([sid, "tool", call_id]).encode()).hexdigest()
+
+
+def _hook_details(breaker, event, link, action):
+    """Checkpoint the normalized action and any usage for later transcript matching."""
+    cid = event.tool_call_id
+    if not cid:
+        return {}
+    logical = link.get("logical") or _call_key(breaker.session_id, cid)
+    old = breaker._tx.get("logical", {}).get(logical, {})
+    event.logical_id = logical
+    blocks = dict(old, tools=_merge_unique(old.get("tools", []), action))
+    if not event.usage.is_empty:
+        event.cost = breaker.engine.calculate(event.model, event.usage)
+        blocks.update(usage=event.usage.to_dict(), cost=event.cost.to_dict(), model=event.model)
+    entry = dict(epoch=breaker.state.reset_count, action=action, logical=logical,
+                 pending=link.get("pending", not link))
+    return dict(logical=logical, blocks=blocks, tool_links={cid: entry})
+
+
 def _handle_locked(data, breaker, now):
     raw_event_name = _hook_name(data)
     event_key = raw_event_name.strip().lower()
@@ -1587,11 +1941,13 @@ def _handle_locked(data, breaker, now):
     all_alerts: list[AlertEvent] = []
 
     # 1. Incremental transcript ingestion (if provided)
-    ingested_events: list[RequestEvent] = []
+    last_event = None
     transcript_path = data.get("transcript_path") or data.get("transcriptPath")
     if isinstance(transcript_path, str) and transcript_path.strip():
-        for event, decision in _ingest(transcript_path.strip(), breaker, "hook"):
-            ingested_events.append(event)
+        # --session can rename the destination ledger. The payload still
+        # identifies which session's records belong to this callback.
+        source_session = _extract_session_id(data, breaker.session_id)
+        for last_event, decision in _ingest(transcript_path.strip(), breaker, "hook", filter_session=source_session):
             all_alerts.extend(decision.alerts)
 
     if call_id and (is_pre or is_post or is_post_failure):
@@ -1607,6 +1963,16 @@ def _handle_locked(data, breaker, now):
     tool_calls = _extract_hook_tool_calls(data)
     error_signature = _extract_hook_error_signature(data, is_post_failure=is_post_failure)
     usage, provider = _extract_generic_usage(data, provider)
+    link = breaker._tx.get("tool_links", {}).get(call_id, {})
+    matched = link.get("epoch") == breaker.state.reset_count
+    turn = breaker._tx.get("logical", {}).get(link.get("logical"), {})
+    # Older hosts omit IDs. In that case only the tool just ingested in
+    # this callback is evidence, never an identical action from history.
+    if not call_id and last_event and tool_calls and last_event.tool_calls == tool_calls:
+        matched = True
+        turn = breaker._tx.get("logical", {}).get(last_event.logical_id, {})
+    if any(turn.get("usage", {}).values()):
+        usage = UsageRecord()
 
     fingerprint = str(data.get("request_fingerprint") or "")
     if not fingerprint and tool_calls:
@@ -1615,14 +1981,8 @@ def _handle_locked(data, breaker, now):
     # 3. Evaluate & persist according to hook phase
     if is_pre:
         # Avoid double-counting if transcript ingestion already recorded this exact tool call
-        already_recorded = bool(
-            ingested_events
-            and tool_calls
-            and ingested_events[-1].tool_calls == tool_calls
-            and not error_signature
-            and usage.is_empty
-        )
-        if already_recorded:
+        already_recorded = matched and usage.is_empty and not error_signature
+        if matched:
             decision = breaker.check_before_request(now=ts, persist=True)
         else:
             decision = breaker.check_before_request(
@@ -1669,11 +2029,12 @@ def _handle_locked(data, breaker, now):
                 endpoint=f"hook:{raw_event_name}",
                 status_code=200,
                 usage=usage,
-                request_fingerprint=fingerprint,
-                tool_calls=tool_calls,
+                request_fingerprint="" if matched else fingerprint,
+                tool_calls=[] if matched else tool_calls,
                 error_signature=error_signature,
             )
-            rec_decision = breaker.record_event(ev, now=ts, persist=True)
+            details = _hook_details(breaker, ev, link, tool_calls)
+            rec_decision = breaker.record_event(ev, now=ts, persist=True, **details)
             all_alerts.extend(rec_decision.alerts)
             if not rec_decision.allowed:
                 breaker.record_blocked(
@@ -1707,10 +2068,8 @@ def _handle_locked(data, breaker, now):
 
     # PostToolUse / PostToolUseFailure / Stop / other hook events
     if is_post or is_post_failure or error_signature or not usage.is_empty:
-        # When paired with PreToolUse, omit tool_calls on error-only failure hooks so
-        # tool_calls aren't double-counted while error_signature still tracks error loops.
-        rec_tool_calls = []
-        rec_fp = fingerprint if rec_tool_calls else ""
+        # Only the outcome advances on completion. Pair it with the original
+        # action even when callbacks are interleaved or omit the tool input.
         ev = RequestEvent(
             timestamp=ts,
             session_id=breaker.session_id,
@@ -1722,11 +2081,12 @@ def _handle_locked(data, breaker, now):
             endpoint=f"hook:{raw_event_name}",
             status_code=200,
             usage=usage,
-            request_fingerprint=rec_fp,
-            tool_calls=rec_tool_calls,
             error_signature=error_signature,
         )
-        decision = breaker.record_event(ev, now=ts, persist=True)
+        action = link.get("action", tool_calls) if matched else tool_calls
+        result = _hook_result(data, error_signature) if is_post or is_post_failure else ""
+        details = _hook_details(breaker, ev, link, action) if not usage.is_empty else {}
+        decision = breaker.record_event(ev, now=ts, result=result, completed_action=action, **details)
         all_alerts.extend(decision.alerts)
     elif is_post or is_stop:
         decision = breaker.check_before_request(now=ts, persist=True)
@@ -1789,15 +2149,19 @@ def run_hook_stdin(
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
 
-    raw = in_stream.read()
+    # Preserve the empty-callback decision for malformed input. Read bytes
+    # where possible so the limit and UTF-8 validation apply before decoding.
     payload: dict[str, Any] = {}
-    if raw and raw.strip():
-        try:
-            parsed = json.loads(raw)
+    try:
+        raw = getattr(in_stream, "buffer", in_stream).read(_MAX_HOOK_BYTES + 1)
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        if raw and len(raw) <= _MAX_HOOK_BYTES:
+            parsed = json.loads(raw.decode("utf-8"))
             if isinstance(parsed, dict):
                 payload = parsed
-        except ValueError:
-            payload = {}
+    except (OSError, ValueError, RecursionError):
+        pass
 
     result = handle_hook_payload(
         payload,
@@ -1809,7 +2173,7 @@ def run_hook_stdin(
     if _hook_name(payload).strip().lower() in _STOP_HOOK_EVENTS:
         result.pop("hookSpecificOutput", None)
         result.pop("decision", None)
-    out_stream.write(json.dumps(result, ensure_ascii=False) + "\n")
+    out_stream.write(json.dumps(result, allow_nan=False) + "\n")
     out_stream.flush()
     return 0
 

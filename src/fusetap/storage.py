@@ -18,11 +18,11 @@ class DatabaseBusyError(TimeoutError):
 
 
 def _digest(data):
-    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def _pack(data):
-    return json.dumps(dict(data, checksum=_digest(data))).encode()
+    return json.dumps(dict(data, checksum=_digest(data)), allow_nan=False).encode()
 
 
 def _unpack(raw):
@@ -33,7 +33,7 @@ def _unpack(raw):
 
 
 def _empty(session):
-    return dict(session_id=session, sequence=0, confirmed=0,
+    return dict(session_id=session, sequence=0, confirmed=0, index_digest="",
                 reserved={}, unsettled={}, tripped=False,
                 trips=0, resets=0, blocks=0, cursors={})
 
@@ -58,29 +58,65 @@ def _apply(state, event):
     elif kind == "fuse_reset":
         state["tripped"] = False
         state["resets"] += 1
+        state.pop("rate_history", None)
+        for turn in state.get("logical", {}).values():
+            turn.pop("pending_tools", None)
+        for cursor in state["cursors"].values():
+            if isinstance(cursor, dict):
+                cursor.pop("prefix_offsets", None)
+                for context in cursor.get("contexts", {}).values():
+                    for name in list(context):
+                        if name.startswith("_pending_"):
+                            del context[name]
     elif kind == "request_blocked":
         state["blocks"] += 1
     elif kind not in ("tool_started", "tool_finished", "cursor", "state", "owner"):
         raise ValueError("unknown event")
     if event["source"]:
         state["cursors"][event["source"]] = event["cursor"]
+    if event.get("tool_links"):
+        state.setdefault("tool_links", {}).update(event["tool_links"])
+    if event.get("turn_alias"):
+        state.setdefault("turn_aliases", {})[event["turn_alias"]] = event["logical"]
+    # Keep one sample per charge in the journal. Only the session checkpoint
+    # needs the full history since reset, including late or future charges.
+    if "rate_sample" in event:
+        state.setdefault("rate_history", []).append(event["rate_sample"])
     if "projection" in event:
-        state["projection"] = event["projection"]
-        tripped = event["projection"]["fuse"]["tripped"]
-        if tripped and not state["tripped"]:
+        projection = event["projection"]
+        # Legacy snapshots appended each charge last and evicted older rows.
+        # Recover each addition once, using its original integer ledger amount.
+        window = projection.get("window")
+        if (window and kind in ("request_completed", "usage_observed")
+                and window != state.get("projection", {}).get("window")):
+            row = window[-1]
+            state.setdefault("rate_history", []).append([row[0], amount, row[2] if len(row) > 2 else ""])
+        # Older journals may contain a stale state save after a trip. Only
+        # fuse_reset (above) can clear the latch and its original diagnosis.
+        if state["tripped"] and not projection["fuse"]["tripped"]:
+            fuse = state.get("projection", {}).get("fuse", {})
+            projection = dict(projection, fuse=dict(fuse, tripped=True))
+        if projection["fuse"]["tripped"] and not state["tripped"]:
             state["trips"] += 1
-        state["tripped"] = tripped
+            state["tripped"] = True
+        state["projection"] = projection
     if event.get("logical"):
         logical = state.setdefault("logical", {})
         key, blocks = event["logical"], event["blocks"]
+        paid = logical.get(key, {}).get("paid", 0) + amount
+        if paid < 0:
+            raise ValueError("correction exceeds logical request charge")
         if "charged" in blocks:
             # M2 recorded the first paid usage only on the observation.
             usage = logical.get(key, {}).get("usage") or event.get("observation", {}).get("usage")
             if usage and any(usage.values()):
                 blocks = dict(tools=blocks["tools"], usage=usage)
-        logical[key] = blocks
+        logical[key] = dict(blocks, paid=paid)
         state["logical_version"] = 2
     state["sequence"] = event["sequence"]
+    settled = event["request_id"] if kind == "request_completed" else None
+    state["index_digest"] = _digest((state["index_digest"], event["sequence"],
+                                     event["event_id"], settled, amount))
 
 
 def _busy(exc):
@@ -246,7 +282,9 @@ class SessionStore:
         if row[2] is not None:
             try:
                 state = _unpack(row[2])
-                if state["sequence"] == row[1] and state["session_id"] == self.session:
+                # Projections predating the index digest need verified replay.
+                if (state["sequence"] == row[1] and state["session_id"] == self.session
+                        and "index_digest" in state):
                     return state
             except ValueError as exc:
                 warnings.warn(f"rebuilding projection: {exc}")
@@ -261,6 +299,13 @@ class SessionStore:
             self.fault("after_begin")
             state = self._state(db)
             sequence = state["sequence"]
+            # Check the lookup columns against evidence derived from committed
+            # events, without decoding every observation on each admission.
+            digest = ""
+            for row in db.execute("SELECT sequence, event_id, settled, amount FROM events ORDER BY sequence"):
+                digest = _digest((digest, *row))
+            if digest != state["index_digest"]:
+                raise ValueError("event index mismatch")
             state["seen"] = _Index(db, "SELECT 1 FROM events WHERE event_id=?")
             state["settled"] = _Index(db, "SELECT 1 FROM events WHERE settled=?")
             yield db, state
@@ -309,7 +354,12 @@ class SessionStore:
             if require_events and not state["sequence"]:
                 raise ValueError("Empty session: no events to export")
             for event in self._events(db):
-                out.write(_pack(event) + b"\n")
+                remaining = memoryview(_pack(event) + b"\n")
+                while remaining:
+                    written = out.write(remaining)
+                    if type(written) is not int or not 0 < written <= len(remaining):
+                        raise OSError("invalid JSONL write count")
+                    remaining = remaining[written:]
 
     def export_jsonl(self, dest, *, overwrite=True, require_events=False):
         """Atomically publish a checksummed, replayable JSONL snapshot."""
@@ -337,8 +387,14 @@ class SessionStore:
         return dest
 
     def _commit(self, db, state, kind, event_id, amount, request_id="", source="", cursor=0, **details):
-        if type(amount) is not int or amount < 0 or not isinstance(event_id, str) or not event_id:
+        if type(amount) is not int or not isinstance(event_id, str) or not event_id:
             raise ValueError("expected stable event ID and nonnegative integer amount")
+        if amount < 0:
+            # Only a reconciled transcript snapshot may credit part of the
+            # same request, e.g. a hook reported a prompt before its cache split.
+            old = state.get("logical", {}).get(details.get("logical"), {})
+            if kind != "usage_observed" or not details.get("blocks") or -amount > old.get("paid", 0):
+                raise ValueError("expected nonnegative integer amount")
         if event_id in state["seen"]:
             return
         if kind in ("request_admitted", "request_completed", "request_interrupted"):

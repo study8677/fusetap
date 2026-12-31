@@ -3,11 +3,12 @@ import fcntl
 import http.client
 import ipaddress
 import json
+import math
 import os
 import secrets
 from contextlib import closing, contextmanager
 
-from .ledger import events_path, reset_fuse_state
+from .ledger import events_path, load_fuse_state, reset_fuse_state
 from .models import FuseState
 
 
@@ -68,6 +69,21 @@ def active_owner(breaker, port, host="127.0.0.1"):
             path.unlink(missing_ok=True)
 
 
+def _reset_response(data, session_id, previous_count):
+    """Validate reset evidence before FuseState can supply defaults or coerce types."""
+    if not isinstance(data, dict):
+        raise ValueError("invalid reset state")
+    count = data.get("reset_count")
+    stamp = data.get("last_reset_at")
+    if (data.get("session_id") != session_id or data.get("tripped") is not False
+            or any(data.get(k) is not None for k in ("reason", "message", "tripped_at"))
+            or type(count) is not int or count <= previous_count
+            or type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0
+            or data.get("updated_at", stamp) != stamp):
+        raise ValueError("unexpected session state after reset")
+    return FuseState.from_dict(data)
+
+
 def reset_session(session_id, home):
     directory = events_path(session_id, home).parent
     path = directory / "runtime.json"
@@ -85,17 +101,16 @@ def reset_session(session_id, home):
             if (not isinstance(host, str) or not is_loopback(host)
                     or type(port) is not int or not 0 < port <= 65535):
                 raise ValueError("invalid loopback control address")
+            previous = load_fuse_state(session_id, home)
             with closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
                 conn.request("POST", "/_fusetap/reset", headers={
                     "Authorization": "Bearer " + runtime["token"]})
                 response = conn.getresponse()
                 if response.status != 200:
                     raise RuntimeError("Active reset rejected")
-                state = FuseState.from_dict(json.loads(response.read())["state"])
-                if state.session_id != session_id or state.tripped:
-                    raise RuntimeError("Active reset returned unexpected session state")
-                return state
+                return _reset_response(json.loads(response.read())["state"], session_id,
+                                       previous.reset_count if previous else 0)
         except FileNotFoundError as exc:
             raise RuntimeError("Session control is starting or stopping. Retry reset.") from exc
-        except (http.client.HTTPException, OSError, ValueError, KeyError, TypeError) as exc:
+        except (http.client.HTTPException, OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
             raise RuntimeError(f"Active proxy control request failed: {exc}") from exc

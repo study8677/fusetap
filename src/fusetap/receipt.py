@@ -17,6 +17,7 @@ from typing import Any
 from .breaker import CircuitBreaker
 from .detector import compute_error_signature, compute_request_fingerprint
 from .ledger import (
+    NANO,
     events_path,
     summarize_events,
     summarize_session,
@@ -157,16 +158,23 @@ def _fit_usd(amount, width):
 
 def _meter_lines(summary):
     fs = summary.fuse_state
+    counts = summary.counts
+    # Older summaries only count partial observations. Prefer the current
+    # unresolved count when available, including an explicit zero after settlement.
+    unresolved = getattr(fs, "unsettled_count", None)
+    if unresolved is None:
+        unresolved = counts.get("unsettled", counts.get("model_partial", 0))
+    label = fs.capability if fs else "OBSERVING"
+    if unresolved or (fs and fs.unsettled_risk_usd):
+        label += " | METERING DEGRADED"
     if not fs:
-        return ["OBSERVING", f"Confirmed       {_fmt_usd(summary.total_cost_usd)}"]
-    label = fs.capability + (" | METERING DEGRADED" if fs.unsettled_risk_usd else "")
+        return [label, f"Confirmed       {_fmt_usd(summary.total_cost_usd)}"]
     lines = [label, f"Confirmed       {_fmt_usd(fs.total_cost_usd)}",
              f"In-flight       {_fmt_usd(fs.in_flight_usd)}",
              f"Unsettled risk  {_fmt_usd(fs.unsettled_risk_usd)}"]
     if summary.storage:
         db = summary.storage
         lines.append(f"SQLite {db['journal_mode'].upper()}  {db['event_count']} events  DB {db['health']}")
-    counts = summary.counts
     if counts.get("model_partial") or counts.get("model_error"):
         lines.append(f"Partial/missing {counts.get('model_partial', 0)}  Errors {counts.get('model_error', 0)}")
     if counts.get("tool_started") or counts.get("tool_succeeded") or counts.get("tool_failed"):
@@ -351,7 +359,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
     if inner >= 44:
         req_w, tok_w, cost_w, share_w = 4, 7, 9, 6
     else:
-        req_w, tok_w, cost_w, share_w = 3, 6, 8, 5
+        req_w, tok_w, cost_w, share_w = 3, 6, 8, 6
     fixed_mb = req_w + tok_w + cost_w + share_w + 4
     model_w = max(4, inner - fixed_mb)
 
@@ -366,21 +374,27 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
     lines.append(_row("." * inner, w))
 
     if summary.model_breakdown:
+        total_nanos = round(summary.total_cost_usd * NANO)
         sorted_models = sorted(
             summary.model_breakdown.items(),
             key=lambda kv: (-float(kv[1].get("cost_usd", 0.0)), -int(kv[1].get("requests", 0)), kv[0]),
         )
         for raw_model, stats in sorted_models:
             reqs = int(stats.get("requests", 0))
-            cost_usd = float(stats.get("cost_usd", 0.0))
+            nanos = round(float(stats.get("cost_usd", 0.0)) * NANO)
+            # Legacy breakdowns accumulated unrounded costs. Reconcile a
+            # single model only within the per-request rounding allowance.
+            if len(sorted_models) == 1 and 2 * abs(nanos - total_nanos) <= reqs:
+                nanos = total_nanos
+            cost_usd = nanos / NANO
             tot_tok = (
                 int(stats.get("input_tokens", 0))
                 + int(stats.get("output_tokens", 0))
                 + int(stats.get("cache_read_tokens", 0))
                 + int(stats.get("cache_creation_tokens", 0))
             )
-            if summary.total_cost_usd > 0:
-                share = (cost_usd / summary.total_cost_usd) * 100.0
+            if total_nanos > 0:
+                share = (nanos / total_nanos) * 100.0
             elif summary.request_count > 0:
                 share = (reqs / summary.request_count) * 100.0
             else:
