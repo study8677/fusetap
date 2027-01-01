@@ -107,6 +107,18 @@ class TestReceiptRendering:
         tricky_lines = _assert_strict_ascii_box(render_receipt(tricky, width=width), width)
         assert any("WARN-ONLY" in line for line in tricky_lines)
 
+    @pytest.mark.parametrize("width", [44, 49, 50, 60])
+    @pytest.mark.parametrize("numbers", [(99, 100, 101, 999), (999, 1000, 1001, 100)])
+    def test_long_turn_labels(self, width, numbers):
+        summary = SessionSummary(
+            session_id="long-session",
+            top_turns=[{"index": n - 1, "model": "sample"} for n in numbers],
+        )
+        lines = _assert_strict_ascii_box(render_receipt(summary, width=width), width)
+        rows = [line for line in lines if line.startswith("| #")]
+        assert [row.split()[1] for row in rows] == [f"#{n}" for n in numbers]
+        assert len({row.index("sample") for row in rows}) == 1
+
     def test_generate_demo_session_determinism_and_status_helpers(self, tmp_path: Path) -> None:
         s1 = generate_demo_session(persist=False)
         s2 = generate_demo_session(base_dir=tmp_path, session_id="persisted-demo", persist=True)
