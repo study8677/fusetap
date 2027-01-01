@@ -11,6 +11,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import termios
 import threading
 import time
 from contextlib import closing, suppress
@@ -695,6 +696,11 @@ print(len(interrupts))
 """
     master, slave = pty.openpty()
     try:
+        # No reader drains the echoed Ctrl+C. On macOS that can block
+        # terminal teardown while the parent waits for the child to exit.
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
         setup = "import fcntl, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0)"
         with _start_cli("run", "--", sys.executable, "-c", child, setup=setup, stdin=slave) as proc:
             try:
