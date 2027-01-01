@@ -1,11 +1,13 @@
 """Command-line interface for FuseTap (stdlib ``argparse`` only).
 
 Subcommands:
+* ``fusetap run``     — wrap a child command in a private loopback proxy
 * ``fusetap proxy``   — start local transparent circuit-breaker reverse proxy
 * ``fusetap watch``   — scan or live-tail local coding-agent JSONL session logs
 * ``fusetap hook``    — process Claude Code / Codex hook JSON from stdin
 * ``fusetap receipt`` — render shareable monospace ASCII billing receipt
 * ``fusetap status``  — inspect one session or list ``--all`` sessions
+* ``fusetap export``  — export checked journal events as JSONL
 * ``fusetap reset``   — re-arm a tripped session fuse
 * ``fusetap demo``    — run deterministic end-to-end demo & print ASCII receipt
 """
@@ -14,7 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
+import sqlite3
 import sys
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Sequence
@@ -23,11 +29,9 @@ from . import __version__
 from .breaker import CircuitBreaker
 from .ledger import (
     events_path,
-    fuse_state_path,
-    get_latest_session_id,
+    get_fusetap_dir,
+    get_sessions_dir,
     list_sessions,
-    reset_fuse_state,
-    sanitize_session_id,
     summarize_session,
 )
 from .models import FuseConfig
@@ -45,14 +49,15 @@ from .receipt import (
 # --------------------------------------------------------------------------- #
 
 
-def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: bool = False) -> None:
+def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: bool = False, positive_budget: bool = False) -> None:
     """Attach standard circuit-breaker threshold arguments to ``parser``."""
     parser.add_argument(
         "--max-cost",
         type=float,
         default=5.0,
         metavar="USD",
-        help="Session USD budget limit; <= 0 disables (default: 5.0)",
+        help=("Session USD budget must be positive (default 5.0)" if positive_budget
+              else "Session USD budget limit (default 5.0, 0 disables)"),
     )
     parser.add_argument(
         "--max-rate-per-min",
@@ -61,7 +66,7 @@ def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: b
         type=float,
         default=1.0,
         metavar="USD_PER_MIN",
-        help="Sliding-window USD/min burn-rate limit; <= 0 disables (default: 1.0)",
+        help="Sliding-window USD/min burn-rate limit; 0 disables (default: 1.0)",
     )
     parser.add_argument(
         "--max-loop",
@@ -83,10 +88,16 @@ def _add_fuse_args(parser: argparse.ArgumentParser, *, include_avalanche_trip: b
         )
 
 
+def _home_path(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("Expected a non-empty home directory")
+    return Path(value)
+
+
 def _add_home_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--home",
-        type=Path,
+        type=_home_path,
         default=None,
         metavar="DIR",
         help="FuseTap ledger home directory (overrides $FUSETAP_HOME, default: ~/.fusetap)",
@@ -101,6 +112,8 @@ def _build_fuse_config(args: argparse.Namespace) -> FuseConfig:
     """
     raw_cost = getattr(args, "max_cost", 5.0)
     raw_rate = getattr(args, "max_rate_per_min", 1.0)
+    if not all(math.isfinite(v) and v >= 0 for v in (raw_cost, raw_rate)):
+        raise ValueError("cost and rate must be finite and nonnegative")
     max_cost = float(raw_cost) if (raw_cost is not None and raw_cost > 0) else 0.0
     max_rate = float(raw_rate) if (raw_rate is not None and raw_rate > 0) else 0.0
     return FuseConfig(
@@ -112,24 +125,42 @@ def _build_fuse_config(args: argparse.Namespace) -> FuseConfig:
     )
 
 
-def _resolve_target_session(
-    args: argparse.Namespace, *, require_existing: bool = True
-) -> tuple[str | None, str | None]:
-    """Resolve ``(session_id, error_message)`` from positional or ``--session`` or latest."""
-    explicit = getattr(args, "session_opt", None) or getattr(args, "session_id", None)
-    base_dir: Path | None = getattr(args, "home", None)
-    if explicit:
-        sid = sanitize_session_id(explicit)
-        if require_existing and not (
-            events_path(sid, base_dir).is_file() or fuse_state_path(sid, base_dir).is_file()
-        ):
-            return None, f"Session '{sid}' not found."
-        return sid, None
+def _validate_session_id(sid: str) -> None:
+    # IDs are hashed, so existing names with Unicode and interior slashes
+    # remain usable. Reject ambiguous paths and terminal control characters.
+    if (not sid.strip() or not sid.isprintable() or len(sid) > 128
+            or any(part in ("", ".", "..") for part in sid.replace("\\", "/").split("/"))):
+        raise ValueError("Invalid session ID: use 1-128 printable characters without path traversal")
 
-    latest = get_latest_session_id(base_dir)
-    if not latest:
-        return None, "No FuseTap sessions found. Run 'fusetap demo' or start 'fusetap proxy'."
-    return latest, None
+
+def _sessions(home):
+    sessions = list_sessions(home, strict=True)
+    if not sessions:
+        raise ValueError("No FuseTap sessions found. Run 'fusetap demo' or start 'fusetap proxy'.")
+    return sessions
+
+
+def _resolve_target_session(args: argparse.Namespace) -> str:
+    if args.session_opt is not None and args.session_id is not None:
+        raise ValueError("Specify the session ID only once")
+    sid = args.session_opt if args.session_opt is not None else args.session_id
+    if sid is None:
+        if args.command == "export":
+            raise ValueError("export requires a session ID")
+        sid = _sessions(args.home)[0]
+    else:
+        # Discovered IDs already match their hashed session directories.
+        _validate_session_id(sid)
+    if not events_path(sid, args.home).is_file():
+        raise ValueError(f"Session '{sid}' not found or unreadable")
+    return sid
+
+
+def _report(sid, home):
+    summary = summarize_session(sid, base_dir=home)
+    if not summary.storage.get("event_count"):
+        raise ValueError(f"Empty session '{sid}': no events recorded")
+    return summary
 
 
 # --------------------------------------------------------------------------- #
@@ -137,49 +168,140 @@ def _resolve_target_session(
 # --------------------------------------------------------------------------- #
 
 
+def _engine(args):
+    engine = PricingEngine(multiplier=getattr(args, "multiplier", None),
+                           pricing_file=args.home / "pricing.json" if args.home else None)
+    if engine.errors:
+        raise ValueError(", ".join(engine.errors))
+    return engine
+
+
+def _cmd_run(args):
+    import signal
+    import subprocess
+    import uuid
+    from .proxy import FuseTapProxyServer, ProxyConfig, shutdown_signals
+
+    command = args.child[1:] if args.child[:1] == ["--"] else args.child
+    if not command:
+        raise ValueError("run requires a command after --")
+    if args.max_cost <= 0:
+        raise ValueError("run requires a positive budget")
+    sid = "run-" + uuid.uuid4().hex
+    breaker = CircuitBreaker(sid, _build_fuse_config(args), args.home, _engine(args))
+    env = os.environ.copy()
+    cfg = ProxyConfig(port=args.port, upstream=args.upstream, max_request_bytes=args.max_request_bytes)
+    cfg.openai_upstream = env.get("OPENAI_BASE_URL") or cfg.openai_upstream
+    cfg.anthropic_upstream = env.get("ANTHROPIC_BASE_URL") or cfg.anthropic_upstream
+    cfg.google_upstream = (env.get("GOOGLE_GEMINI_BASE_URL") or env.get("GEMINI_API_BASE_URL")
+                           or cfg.google_upstream)
+    # Terminal job control already delivers Ctrl+C to the entire foreground
+    # group. Give unattended commands a private group including their helpers.
+    grouped = not sys.stdin.isatty()
+    with shutdown_signals(interactive=not grouped) as signals, FuseTapProxyServer(cfg, breaker) as server:
+        if signals:
+            return 128 + signals[0]
+        server.log(f"FuseTap {breaker.state.capability} {server.url} session={sid}")
+        env.update(OPENAI_BASE_URL=server.url + "/v1", ANTHROPIC_BASE_URL=server.url,
+                   GOOGLE_GEMINI_BASE_URL=server.url, GEMINI_API_BASE_URL=server.url)
+        for key in ("no_proxy", "NO_PROXY"):
+            env[key] = ",".join(filter(None, [env.get(key) or env.get(key.swapcase()), "127.0.0.1"]))
+        with subprocess.Popen(command, env=env, start_new_session=grouped) as child:
+            try:
+                while not signals:
+                    try:
+                        child.wait(timeout=.1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                if signals:
+                    if grouped:
+                        with suppress(ProcessLookupError):
+                            os.killpg(child.pid, signals[0])
+                    else:
+                        child.send_signal(signals[0])
+                    try:
+                        child.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                # Helpers can outlive the group leader even on a normal exit.
+                if grouped:
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                elif child.poll() is None:
+                    child.kill()
+                code = child.wait()
+    try:
+        if not server.protected:
+            server.log("警告：未确认代理接管，未观察到受保护的模型请求。")
+        server.log(render_receipt(summarize_session(sid, args.home), base_dir=args.home))
+    except Exception as exc:
+        # Reporting is best effort once the child has exited.
+        with suppress(OSError, ValueError):
+            print(f"fusetap run: could not report final receipt: {exc}", file=sys.stderr)
+    if code < 0:
+        # Preserve POSIX signal termination after flushing the receipt.
+        if -code not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(-code, signal.SIG_DFL)
+        os.kill(os.getpid(), -code)
+    return code
+
+
 def _cmd_proxy(args: argparse.Namespace) -> int:
+    from .control import is_loopback
     from .proxy import ProxyConfig, run_proxy
 
-    session_id = sanitize_session_id(
-        args.session or datetime.now().strftime("proxy-%Y%m%d-%H%M%S")
-    )
+    session_id = args.session or datetime.now().strftime("proxy-%Y%m%d-%H%M%S")
     fuse_cfg = _build_fuse_config(args)
-    engine = (
-        PricingEngine(multiplier=args.multiplier)
-        if args.multiplier is not None
-        else None
-    )
+    engine = _engine(args)
     breaker = CircuitBreaker.from_ledger(
         session_id,
         config=fuse_cfg,
         base_dir=args.home,
         engine=engine,
     )
+    if args.host != "localhost" and not is_loopback(args.host):
+        print("Warning: model forwarding is unauthenticated outside loopback.", file=sys.stderr)
     proxy_cfg = ProxyConfig(
         host=args.host,
         port=args.port,
+        max_request_bytes=args.max_request_bytes,
         upstream=args.upstream,
         openai_upstream=args.openai_upstream,
         anthropic_upstream=args.anthropic_upstream,
+        google_upstream=args.google_upstream,
     )
     rc = run_proxy(proxy_cfg, breaker)
     return int(rc) if isinstance(rc, int) else 0
 
 
 def _cmd_watch(args: argparse.Namespace) -> int:
-    from .watcher import watch_paths
+    from .watcher import _discover_jsonl_files, watch_paths
+
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        raise ValueError("--poll-interval must be finite and positive")
+    for path in args.paths:
+        if not path.strip() or not (Path(path).expanduser().is_dir() or _discover_jsonl_files([path])):
+            raise ValueError(f"Watch path not found or unreadable: {path!r}")
 
     fuse_cfg = _build_fuse_config(args)
+    _engine(args)
+    print("FuseTap OBSERVING", file=sys.stderr)
     summary = watch_paths(
         args.paths,
         config=fuse_cfg,
         session_id=args.session,
         base_dir=args.home,
         follow=bool(args.follow),
+        from_end=args.follow and not args.from_start and any(Path(p).expanduser().is_dir() for p in args.paths),
+        status_stream=sys.stderr,
         poll_interval=float(args.poll_interval),
     )
+    if not args.follow and not (summary.counts or summary.blocked_count):
+        raise ValueError("No session observations found in the supplied watch paths")
     if args.receipt:
-        print(render_receipt(summary, width=args.width))
+        print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
 
 
@@ -187,6 +309,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     from .watcher import run_hook_stdin
 
     fuse_cfg = _build_fuse_config(args)
+    _engine(args)
     rc = run_hook_stdin(
         config=fuse_cfg,
         session_id=args.session,
@@ -196,52 +319,60 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
 
 def _cmd_receipt(args: argparse.Namespace) -> int:
-    sid, err = _resolve_target_session(args, require_existing=True)
-    if err or not sid:
-        print(f"fusetap receipt: {err}", file=sys.stderr)
-        return 1
-    summary = summarize_session(sid, base_dir=args.home)
+    summary = _report(_resolve_target_session(args), args.home)
     if args.json:
-        print(json.dumps(summary.to_dict(), indent=2))
+        print(json.dumps(summary.to_dict(), indent=2, allow_nan=False))
     else:
-        print(render_receipt(summary, width=args.width))
+        print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
     if args.all:
-        sids = list_sessions(args.home)
-        summaries = [summarize_session(s, base_dir=args.home) for s in sids]
+        if args.session_id is not None or args.session_opt is not None:
+            raise ValueError("--all cannot be combined with a session ID")
+        summaries = [_report(s, args.home) for s in _sessions(args.home)]
         if args.json:
-            print(json.dumps([s.to_dict() for s in summaries], indent=2))
+            print(json.dumps([s.to_dict() for s in summaries], indent=2, allow_nan=False))
         else:
             print(render_sessions_table(summaries))
         return 0
 
-    sid, err = _resolve_target_session(args, require_existing=True)
-    if err or not sid:
-        print(f"fusetap status: {err}", file=sys.stderr)
-        return 1
-    summary = summarize_session(sid, base_dir=args.home)
+    summary = _report(_resolve_target_session(args), args.home)
     if args.json:
-        print(json.dumps(summary.to_dict(), indent=2))
+        print(json.dumps(summary.to_dict(), indent=2, allow_nan=False))
     else:
         print(render_status(summary))
     return 0
 
 
-def _cmd_reset(args: argparse.Namespace) -> int:
-    explicit = args.session_opt or args.session_id
-    if explicit:
-        sid = sanitize_session_id(explicit)
-    else:
-        latest = get_latest_session_id(args.home)
-        if not latest:
-            print("fusetap reset: No FuseTap sessions found to reset.", file=sys.stderr)
-            return 1
-        sid = latest
+def _cmd_export(args: argparse.Namespace) -> int:
+    from tempfile import SpooledTemporaryFile
+    from .storage import SessionStore
 
-    state = reset_fuse_state(sid, base_dir=args.home)
+    sid = _resolve_target_session(args)
+    store = SessionStore(get_fusetap_dir(args.home), sid)
+    if args.output == "-":
+        # Stage before stdout so a bad checksum cannot produce a partial export.
+        with SpooledTemporaryFile(max_size=1 << 20) as out:
+            store.write_jsonl(out, require_events=True)
+            out.seek(0)
+            for line in out:
+                sys.stdout.write(line.decode("ascii"))
+    else:
+        dest = Path(args.output).expanduser()
+        if not args.output.strip() or dest.is_dir() or dest.resolve().is_relative_to(
+                get_sessions_dir(args.home).resolve()):
+            raise ValueError("Export requires a file outside the sessions directory")
+        store.export_jsonl(dest, overwrite=False, require_events=True)
+    return 0
+
+
+def _cmd_reset(args: argparse.Namespace) -> int:
+    sid = _resolve_target_session(args)
+    _report(sid, args.home)
+    from .control import reset_session
+    state = reset_session(sid, args.home)
     print(
         f"Fuse reset for session '{state.session_id}' "
         f"(status: ARMED, resets: {state.reset_count}, total spend: ${state.total_cost_usd:.4f})."
@@ -258,7 +389,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(summary.to_dict(), indent=2))
     else:
-        print(render_receipt(summary, width=args.width))
+        print(render_receipt(summary, width=args.width, base_dir=args.home))
     return 0
 
 
@@ -271,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``fusetap`` :class:`argparse.ArgumentParser`."""
     parser = argparse.ArgumentParser(
         prog="fusetap",
-        description="FuseTap — local zero-DB circuit breaker & prompt-cache billing receipt for coding agents.",
+        description="FuseTap — local circuit breaker & prompt-cache billing receipt for coding agents.",
     )
     parser.add_argument(
         "--version",
@@ -280,11 +411,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
+    run = sub.add_parser("run", help="Run a command behind a private loopback proxy")
+    _add_home_arg(run)
+    _add_fuse_args(run, include_avalanche_trip=True, positive_budget=True)
+    run.add_argument("--upstream", default="", help="Override all provider base URLs")
+    run.add_argument("--port", type=int, default=0, help="Private loopback port (default: 0, automatic)")
+    run.add_argument("child", nargs=argparse.REMAINDER)
+    run.set_defaults(_handler=_cmd_run)
+
     # 1. fusetap proxy
     p_proxy = sub.add_parser(
         "proxy",
         help="Run local transparent reverse proxy with real-time cost & loop fuses",
-        description="Start the local HTTP circuit-breaker proxy for Anthropic & OpenAI APIs.",
+        description="Start the local HTTP circuit-breaker proxy for Anthropic, OpenAI and Gemini APIs.",
     )
     p_proxy.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_proxy.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -315,6 +454,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional global price multiplier override (e.g. relay discount/markup)",
     )
+    p_proxy.add_argument("--google-upstream", default="https://generativelanguage.googleapis.com")
+    for command in (p_proxy, run):
+        command.add_argument("--max-request-bytes", type=int, default=16 << 20,
+                             help="Maximum wire and decoded generation request size (default: 16777216)")
     _add_home_arg(p_proxy)
     p_proxy.set_defaults(_handler=_cmd_proxy)
 
@@ -354,6 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=60,
         help="Receipt character width when --receipt is set (default: 60)",
     )
+    p_watch.add_argument("--from-start", action="store_true")
     _add_home_arg(p_watch)
     p_watch.set_defaults(_handler=_cmd_watch)
 
@@ -431,6 +575,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_home_arg(p_status)
     p_status.set_defaults(_handler=_cmd_status)
 
+    export = sub.add_parser("export", help="Export checksummed session events as JSONL")
+    export.add_argument("session_id", nargs="?", help="Session ID")
+    export.add_argument("--session", dest="session_opt", help="Session ID (flag alias)")
+    export.add_argument("-o", "--output", default="-", metavar="FILE",
+                        help="New JSONL file outside the ledger (default: stdout)")
+    _add_home_arg(export)
+    export.set_defaults(_handler=_cmd_export)
+
     # 6. fusetap reset
     p_reset = sub.add_parser(
         "reset",
@@ -494,7 +646,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     try:
+        if getattr(args, "session", None) is not None:
+            _validate_session_id(args.session)
+        if not 1 <= getattr(args, "width", 60) <= 4096:
+            raise ValueError("--width must be between 1 and 4096")
+        if not 0 <= getattr(args, "port", 0) <= 65535:
+            raise ValueError("--port must be between 0 and 65535")
+        if getattr(args, "max_request_bytes", 1) < 1:
+            raise ValueError("--max-request-bytes must be positive")
+        home = get_fusetap_dir(args.home)
+        if home.exists() and not home.is_dir():
+            raise ValueError(f"Ledger home is not a directory: {home}")
         return int(handler(args))
+    except sqlite3.Error as exc:
+        print(f"fusetap {args.command}: Cannot read or update SQLite database: {exc}", file=sys.stderr)
+        return 1
+    except (KeyError, IndexError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        print(f"fusetap {args.command}: Invalid input or damaged session data ({exc})", file=sys.stderr)
+        return 1
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"fusetap {args.command}: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 130
 

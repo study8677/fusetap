@@ -9,6 +9,7 @@ and screenshots.
 from __future__ import annotations
 
 import re
+import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,8 @@ from typing import Any
 from .breaker import CircuitBreaker
 from .detector import compute_error_signature, compute_request_fingerprint
 from .ledger import (
+    NANO,
     events_path,
-    fuse_state_path,
-    sanitize_session_id,
     summarize_events,
     summarize_session,
 )
@@ -32,6 +32,7 @@ from .models import (
     SessionSummary,
     UsageRecord,
 )
+from .prefix import PrefixMonitor
 from .pricing import PricingEngine
 
 _DATE_SUFFIX_RE = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
@@ -149,9 +150,94 @@ def _kv_row(label: str, value: str, width: int, colon_col: int = 24) -> str:
 
 
 def _fmt_usd(amount: float) -> str:
-    if amount < 0:
-        return f"-${abs(amount):.4f}"
-    return f"${amount:.4f}"
+    # Keep at least four decimals, preserving sub-cent precision through nanodollars.
+    whole, fraction = divmod(round(abs(amount) * 10**9), 10**9)
+    digits = f"{fraction:09d}".rstrip("0").ljust(4, "0")
+    return ("-" if amount < 0 else "") + f"${whole}.{digits}"
+
+
+def _fit_usd(amount, width):
+    exact = _fmt_usd(amount)
+    if len(exact) <= width:
+        return exact
+    for precision in range(4, -1, -1):
+        value = f"${amount:.{precision}f}"
+        if len(value) <= width and round(amount, precision):
+            return value
+    return f"${amount:.1e}"
+
+
+def _meter_lines(summary):
+    fs = summary.fuse_state
+    counts = summary.counts
+    # Older summaries only count partial observations. Prefer the current
+    # unresolved count when available, including an explicit zero after settlement.
+    unresolved = getattr(fs, "unsettled_count", None)
+    if unresolved is None:
+        unresolved = counts.get("unsettled", counts.get("model_partial", 0))
+    label = fs.capability if fs else "OBSERVING"
+    if unresolved or (fs and fs.unsettled_risk_usd):
+        label += " | METERING DEGRADED"
+    if not fs:
+        return [label, f"Confirmed       {_fmt_usd(summary.total_cost_usd)}"]
+    lines = [label, f"Confirmed       {_fmt_usd(fs.total_cost_usd)}",
+             f"In-flight       {_fmt_usd(fs.in_flight_usd)}",
+             f"Unsettled risk  {_fmt_usd(fs.unsettled_risk_usd)}"]
+    if summary.storage:
+        db = summary.storage
+        lines.append(f"SQLite {db['journal_mode'].upper()}  {db['event_count']} events  DB {db['health']}")
+    if counts.get("model_partial") or counts.get("model_error"):
+        lines.append(f"Partial/missing {counts.get('model_partial', 0)}  Errors {counts.get('model_error', 0)}")
+    if counts.get("tool_started") or counts.get("tool_succeeded") or counts.get("tool_failed"):
+        lines.append(f"Tools: {counts.get('tool_started', 0)} started, "
+                     f"{counts.get('tool_succeeded', 0)} ok, {counts.get('tool_failed', 0)} failed")
+    if counts.get("fallback_price"):
+        lines.append(f"Estimated pricing: {counts['fallback_price']} requests")
+    if fs.cache_cause and not summary.prefix_diffs:
+        lines.extend([fs.cache_cause, _advice(fs.cache_cause)])
+    return lines
+
+
+def _advice(tag):
+    return {
+        "[CAUSE: system_prompt_mutated]": "Keep the system prompt stable.",
+        "[CAUSE: new_subagent_cold_start]": "Check whether the agent changed.",
+        "[CAUSE: ttl_expired]": "Check gaps between calls and cache TTL.",
+        "[CAUSE: tools_mutated]": "Keep tool schemas and ordering stable.",
+    }.get(tag, "Append turns without rewriting history.")
+
+
+def _prefix_lines(summary):
+    yield f"Est. wasted tokens  {summary.wasted_tokens:,}"
+    yield f"Wasted USD (lower bound)  {_fmt_usd(summary.wasted_usd)}"
+    yield "Excludes cache write premiums."
+    for diff in summary.prefix_diffs:
+        yield diff["tag"]
+        yield f"Turn #{diff['turn']}  {diff['elapsed_sec']}s gap  {diff['confidence']} confidence"
+        if block := diff.get("system_prompt"):
+            yield f"system_prompt block[{block['block_index']}]"
+            if "offset" in block:
+                yield f"First changed character at {block['offset']}"
+            yield f"{block['old_chars']} -> {block['new_chars']} chars"
+            yield f"{block['old_hash']} -> {block['new_hash']}"
+        if tools := diff.get("tools"):
+            for key in ("added", "removed", "changed"):
+                if tools.get(key):
+                    yield f"tools {key}: " + ", ".join(tools[key])
+            if "order_changed" in tools:
+                yield "tools reordered" if tools["order_changed"] else "tools configuration changed"
+            if tools.get("truncated"):
+                yield "tools list truncated"
+        if msg := diff.get("messages"):
+            yield f"messages[{msg['index']}] {msg['old_role']} -> {msg['new_role']}"
+            yield f"{msg['old_hash']} -> {msg['new_hash']}"
+        usd = "price unknown" if diff["price_fallback"] else _fmt_usd(diff["wasted_usd"])
+        yield f"Est. waste {diff['wasted_tokens']:,} tokens / {usd} (lower bound)"
+        yield _advice(diff["tag"])
+
+
+def _savings(amount):
+    return f"{_fmt_usd(-amount)} cache overhead" if amount < 0 else f"{_fmt_usd(amount)} saved"
 
 
 def _fmt_compact_tokens(count: int) -> str:
@@ -250,7 +336,7 @@ def _progress_bar(rate: float, bar_width: int = 20) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
+def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -> str:
     """Render a shareable, strictly fixed-width monospace ASCII billing receipt.
 
     Every returned line has ``len(line) == width`` and uses only pure 1-column
@@ -265,7 +351,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     # 1. Receipt Header
     lines.append(_rule(w, "="))
     lines.append(_center_row("FUSETAP  //  AGENT COST RECEIPT", w))
-    lines.append(_center_row("LOCAL ZERO-DB COST FUSE", w))
+    lines.extend(_row(line, w) for line in _meter_lines(summary))
     lines.append(_rule(w, "="))
     lines.append(_meta_row("Session", summary.session_id or "default", w))
     lines.append(_meta_row("Date (UTC)", _fmt_utc(summary.started_at), w))
@@ -284,7 +370,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     if inner >= 44:
         req_w, tok_w, cost_w, share_w = 4, 7, 9, 6
     else:
-        req_w, tok_w, cost_w, share_w = 3, 6, 8, 5
+        req_w, tok_w, cost_w, share_w = 3, 6, 8, 6
     fixed_mb = req_w + tok_w + cost_w + share_w + 4
     model_w = max(4, inner - fixed_mb)
 
@@ -299,21 +385,27 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     lines.append(_row("." * inner, w))
 
     if summary.model_breakdown:
+        total_nanos = round(summary.total_cost_usd * NANO)
         sorted_models = sorted(
             summary.model_breakdown.items(),
             key=lambda kv: (-float(kv[1].get("cost_usd", 0.0)), -int(kv[1].get("requests", 0)), kv[0]),
         )
         for raw_model, stats in sorted_models:
             reqs = int(stats.get("requests", 0))
-            cost_usd = float(stats.get("cost_usd", 0.0))
+            nanos = round(float(stats.get("cost_usd", 0.0)) * NANO)
+            # Legacy breakdowns accumulated unrounded costs. Reconcile a
+            # single model only within the per-request rounding allowance.
+            if len(sorted_models) == 1 and 2 * abs(nanos - total_nanos) <= reqs:
+                nanos = total_nanos
+            cost_usd = nanos / NANO
             tot_tok = (
                 int(stats.get("input_tokens", 0))
                 + int(stats.get("output_tokens", 0))
                 + int(stats.get("cache_read_tokens", 0))
                 + int(stats.get("cache_creation_tokens", 0))
             )
-            if summary.total_cost_usd > 0:
-                share = (cost_usd / summary.total_cost_usd) * 100.0
+            if total_nanos > 0:
+                share = (nanos / total_nanos) * 100.0
             elif summary.request_count > 0:
                 share = (reqs / summary.request_count) * 100.0
             else:
@@ -322,7 +414,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
                 f"{_abbrev_model(raw_model, model_w).ljust(model_w)} "
                 f"{_trunc(str(reqs), req_w).rjust(req_w)} "
                 f"{_trunc(_fmt_compact_tokens(tot_tok), tok_w).rjust(tok_w)} "
-                f"{_trunc(_fmt_usd(cost_usd), cost_w).rjust(cost_w)} "
+                f"{_fit_usd(cost_usd, cost_w).rjust(cost_w)} "
                 f"{_fmt_pct(share, share_w).rjust(share_w)}"
             )
             lines.append(_row(row_str, w))
@@ -368,13 +460,16 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
     lines.append(_row("PROMPT CACHE DIAGNOSTICS", w))
     bar_len = 20 if inner >= 50 else max(6, inner - 28)
     lines.append(_kv_row("Cache Hit Rate", _progress_bar(summary.cache_hit_rate, bar_len), w))
-    savings_str = f"{_fmt_usd(summary.cache_savings_usd)} saved"
-    lines.append(_kv_row("Est. Cache Savings", savings_str, w))
+    savings_str = _savings(summary.cache_savings_usd)
+    lines.append(_kv_row("Cache" if summary.cache_savings_usd < 0 else "Est. Cache Savings", savings_str, w))
     if summary.cache_avalanche_count > 0:
         avalanche_str = f"[!] {summary.cache_avalanche_count} detected"
     else:
         avalanche_str = "0 detected"
     lines.append(_kv_row("Cache Avalanche Events", avalanche_str, w))
+
+    for line in _prefix_lines(summary):
+        lines.extend(_row(part, w) for part in textwrap.wrap(line, max(1, inner)))
 
     # 5. Circuit Breaker & Stop-Loss
     lines.append(_rule(w, "-"))
@@ -409,7 +504,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
             turn_num = int(turn.get("index", 0)) + 1
             turn_label = f"#{turn_num:02d}" if turn_w >= 4 and turn_num < 100 else f"#{turn_num}"
             t_model = _abbrev_model(str(turn.get("model", "unknown")), t_model_w)
-            t_cost = _fmt_usd(float(turn.get("cost_usd", 0.0)))
+            t_cost = _fit_usd(float(turn.get("cost_usd", 0.0)), t_cost_w)
             t_hit = max(0.0, min(1.0, float(turn.get("cache_hit_rate", 0.0)))) * 100.0
             t_tag = _turn_tag(list(turn.get("alerts") or []))
             t_row = (
@@ -451,24 +546,16 @@ def render_receipt(summary: SessionSummary, *, width: int = 60) -> str:
             else (str(fs.reason) if (fs and fs.reason) else "unknown")
         )
         lines.append(_row(f"STATUS: WARN-ONLY (alerted: {reason_val})", w))
-        ledger_hint = f"Zero-DB ledger: ~/.fusetap/sessions/{sid}.jsonl"
-        if len(ledger_hint) <= inner:
-            lines.append(_row(ledger_hint, w))
-        else:
-            lines.append(_row("Zero-DB ledger:", w))
-            lines.append(_row(f"  ~/.fusetap/sessions/{sid}.jsonl", w))
     else:
         if summary.cache_avalanche_count > 0:
             lines.append(_row("STATUS: ARMED (CACHE AVALANCHE FLAGGED [!])", w))
         else:
             lines.append(_row("STATUS: ARMED // ALL FUSES NOMINAL", w))
-        ledger_hint = f"Zero-DB ledger: ~/.fusetap/sessions/{sid}.jsonl"
-        if len(ledger_hint) <= inner:
-            lines.append(_row(ledger_hint, w))
-        else:
-            lines.append(_row("Zero-DB ledger:", w))
-            lines.append(_row(f"  ~/.fusetap/sessions/{sid}.jsonl", w))
 
+    if not is_tripped and inner:
+        path = str(events_path(summary.session_id or "default", base_dir))
+        lines.append(_row("Local ledger", w))
+        lines.extend(_row(path[i:i + inner], w) for i in range(0, len(path), inner))
     lines.append(_rule(w, "="))
 
     # Final defensive invariant guard: every line strictly == w chars
@@ -495,6 +582,7 @@ def render_status(summary: SessionSummary) -> str:
     models = ", ".join(summary.model_breakdown.keys()) if summary.model_breakdown else "none"
     out = [
         f"FuseTap Session : {sid}",
+        *_meter_lines(summary),
         f"Breaker Status  : {status}",
         f"Started (UTC)   : {_fmt_utc(summary.started_at)}  (duration {_fmt_duration(summary.duration_sec)})",
         f"Requests        : {summary.request_count} ok / {summary.blocked_count} blocked",
@@ -507,8 +595,9 @@ def render_status(summary: SessionSummary) -> str:
         ),
         (
             f"Prompt Cache    : {summary.cache_hit_rate * 100:.1f}% hit  |  "
-            f"{_fmt_usd(summary.cache_savings_usd)} saved  |  avalanches: {avalanche_note}"
+            f"{_savings(summary.cache_savings_usd)}  |  avalanches: {avalanche_note}"
         ),
+        *_prefix_lines(summary),
         f"Models          : {_ascii_clean(models)}",
     ]
     fs = summary.fuse_state
@@ -525,22 +614,27 @@ def render_sessions_table(summaries: list[SessionSummary]) -> str:
     if not summaries:
         return "No FuseTap sessions found."
 
-    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    rows: list[tuple[str, ...]] = []
     for s in summaries:
         rows.append(
             (
                 _trunc(s.session_id or "default", 26),
                 _trunc(_breaker_status_text(s), 22),
+                _meter_lines(s)[0],
                 f"{s.request_count}/{s.blocked_count}",
                 _fmt_usd(s.total_cost_usd),
                 f"{s.cache_hit_rate * 100:.1f}%",
                 _fmt_usd(s.cache_savings_usd),
                 _fmt_usd(s.estimated_stop_loss_usd),
                 _fmt_duration(s.duration_sec),
+                (f"SQLite {s.storage['journal_mode'].upper()} {s.storage['health']}" if s.storage else "-"),
+                str(s.storage.get("event_count", "-")),
+                f"{s.wasted_tokens} / {_fmt_usd(s.wasted_usd)}",
             )
         )
 
-    headers = ("SESSION", "STATUS", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION")
+    headers = ("SESSION", "STATUS", "CAPABILITY", "OK/BLK", "SPEND", "CACHE%", "SAVED", "STOP-LOSS", "DURATION",
+               "STORAGE", "EVENTS", "EST. WASTE (TOK/USD LOWER BOUND)")
     left_aligned = {0, 1}
     widths = [
         max(len(headers[i]), *(len(r[i]) for r in rows))
@@ -575,7 +669,7 @@ def generate_demo_session(
     """Simulate a deterministic 10-turn Coding Agent session + 2 blocked retries.
 
     Exercises the real :class:`PricingEngine`, :class:`CircuitBreaker`,
-    ``CacheAvalancheDetector``, ``LoopDetector``, and JSONL ``ledger``:
+    ``CacheAvalancheDetector``, ``LoopDetector``, and SQLite ``ledger``:
 
     * Turns 1-5: Cold start + warmed-up prompt cache turns (88-92% cache hit)
       across Claude Sonnet 4.5 and GPT-5-codex-mini, saving real dollars.
@@ -588,14 +682,13 @@ def generate_demo_session(
     * Attempts 11-12: 2 upstream requests intercepted pre-flight with HTTP 429,
       recording real **Estimated Stop-Loss Saved**.
     """
-    sid = sanitize_session_id(session_id)
+    sid = session_id
     if persist:
-        for stale in (events_path(sid, base_dir), fuse_state_path(sid, base_dir)):
-            try:
-                if stale.is_file():
-                    stale.unlink()
-            except OSError:
-                pass
+        # Claim a new directory exclusively. A collision always stays in memory.
+        try:
+            events_path(sid, base_dir).parent.mkdir(parents=True, mode=0o700)
+        except FileExistsError:
+            persist = False
 
     engine = PricingEngine(load_env=False)
     config = FuseConfig(
@@ -792,6 +885,8 @@ def generate_demo_session(
         ),
     ]
 
+    monitor = PrefixMonitor(engine)
+    system = "Coding assistant"
     for offset, model, endpoint, usage, pre_msgs, tool_calls, err_sig, latency_ms in script:
         ts = t0 + offset
         fp = compute_request_fingerprint(model, pre_msgs)
@@ -832,6 +927,9 @@ def generate_demo_session(
             tool_calls=tool_calls,  # normalized inside record_event
             error_signature=err_sig,
         )
+        if pre_msgs[0]["content"].startswith("[SYSTEM PROMPT MUTATED"):
+            system += f" at {ts}"
+        monitor.observe(ev, {"system": system})
         breaker.record_event(ev, now=ts, persist=persist)
         events.append(ev)
 

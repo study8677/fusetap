@@ -1,0 +1,7 @@
+: keep-alive
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Checking."}]},"index":0}],"usageMetadata":{"promptTokenCount":10240,"candidatesTokenCount":2,"totalTokenCount":10242},"modelVersion":"gemini-2.5-flash"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[
+data: {"functionCall":{"name":"lookup","args":{"city":"上海"}}}]},"index":0,"finishReason":"STOP"}],
+data: "usageMetadata":{"promptTokenCount":10240,"cachedContentTokenCount":8192,"candidatesTokenCount":31,"thoughtsTokenCount":9,"totalTokenCount":10280},"modelVersion":"gemini-2.5-flash"}

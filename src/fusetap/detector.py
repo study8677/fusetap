@@ -17,6 +17,8 @@ import hashlib
 import json
 import re
 import time
+from copy import deepcopy
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 from .models import (
@@ -31,8 +33,6 @@ from .pricing import normalize_model_name
 
 if TYPE_CHECKING:  # pragma: no cover
     from .pricing import PricingEngine
-
-PER_MILLION = 1_000_000.0
 
 #: Keys that differ between otherwise-identical requests and must not affect
 #: fingerprints (ids, cache breakpoints, thinking signatures, timestamps...).
@@ -76,16 +76,35 @@ def short_hash(text: str, length: int = 16) -> str:
 _PAYLOAD_KEYS = frozenset({"input", "arguments", "args", "tool_input", "parameters"})
 
 
-def _scrub(obj: Any) -> Any:
+_RESULT_NOISE = frozenset({"duration_ms", "duration_s", "elapsed_ms", "elapsed_s", "attempt"})
+_ATTEMPT = re.compile(r"\battempt\s*#?\d+\b", re.I)
+
+
+def _scrub(obj: Any, result: bool = False, assistant: bool = False, function: bool = False) -> Any:
     """Recursively drop ``VOLATILE_KEYS`` from dicts (tool payloads kept verbatim)."""
     if isinstance(obj, Mapping):
-        return {
-            str(k): (v if k in _PAYLOAD_KEYS else _scrub(v))
-            for k, v in obj.items()
-            if k not in VOLATILE_KEYS
-        }
+        assistant = assistant or obj.get("role") in ("assistant", "model")
+        result = (result or obj.get("role") in ("tool", "function")
+                  or obj.get("type") in ("tool_result", "function_call_output", "custom_tool_call_output"))
+        cleaned = {}
+        for k, v in obj.items():
+            if k in VOLATILE_KEYS or (result and k in _RESULT_NOISE):
+                continue
+            if k == "arguments" and (function or obj.get("type") == "function_call"):
+                # Canonicalize JSON syntax without stripping IDs inside arguments.
+                v = _maybe_json(v)
+            elif k not in _PAYLOAD_KEYS:
+                v = _scrub(v, result or k == "functionResponse", assistant,
+                           function=k in ("function", "function_call"))
+            cleaned[str(k)] = v
+        return cleaned
     if isinstance(obj, (list, tuple)):
-        return [_scrub(v) for v in obj]
+        return [_scrub(v, result, assistant) for v in obj]
+    if isinstance(obj, str):
+        if result:
+            return normalize_tool_text(obj)
+        if assistant:
+            return _ATTEMPT.sub("Attempt #", obj)
     return obj
 
 
@@ -185,9 +204,20 @@ _VOLATILE_TEXT_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"  # uuid
     r"|\b[0-9a-f]{16,}\b"  # long hex ids
     r"|\b(?:req|msg|call|toolu|chatcmpl|resp)_[A-Za-z0-9]+"  # api ids
-    r"|\d+(?:\.\d+)?",  # numbers / durations / line numbers
+    r"|\b(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+    r"|\battempt\s*#?\d+\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:ms|s|seconds?)\b",
     re.IGNORECASE,
 )
+
+
+def normalize_tool_text(text: str) -> str:
+    return _VOLATILE_TEXT_RE.sub("#", text)
+
+
+def normalize_tool_data(data: Mapping[str, Any]) -> str:
+    """Use the same volatile-field policy for structured results and request tails."""
+    return stable_json(_scrub(data, result=True))
 
 
 def compute_error_signature(status_code: int | None = None, error: Any = None) -> str:
@@ -195,7 +225,7 @@ def compute_error_signature(status_code: int | None = None, error: Any = None) -
 
     ``error`` may be an API error body (``{"error": {"type", "message"}}``),
     an error dict, an exception or a string (e.g. a failing tool result).
-    Volatile substrings (ids, numbers) are masked before hashing. Returns
+    Volatile substrings (ids, clocks, durations) are masked before hashing. Returns
     ``""`` for success (status < 400 and no error).
     Format: ``"<status|na>:<error_type>:<hash10>"``.
     """
@@ -206,7 +236,11 @@ def compute_error_signature(status_code: int | None = None, error: Any = None) -
     if isinstance(error, Mapping):
         inner = error.get("error") if isinstance(error.get("error"), Mapping) else error
         etype = str(inner.get("type") or inner.get("code") or inner.get("status") or etype)
-        message = str(inner.get("message") or inner.get("detail") or stable_json(inner))
+        detail = inner.get("message") or inner.get("detail") or inner
+        if isinstance(detail, (Mapping, list, tuple)):
+            message = stable_json(_scrub(detail, result=True))
+        else:
+            message = str(detail)
     elif isinstance(error, BaseException):
         etype = type(error).__name__
         message = str(error)
@@ -243,6 +277,9 @@ class LoopDetector:
 
     def __init__(self, max_loop: int = 3) -> None:
         self.max_loop = int(max_loop)
+        self._pending_text = ""
+        self._history = {d: [] for d in self.DIMENSIONS}
+        self._period_length = {d: 0 for d in self.DIMENSIONS}
         self._last: dict[str, str] = {d: "" for d in self.DIMENSIONS}
         self._streak: dict[str, int] = {d: 0 for d in self.DIMENSIONS}
 
@@ -278,14 +315,34 @@ class LoopDetector:
                 nxt[dim] = 1
         return nxt
 
+    def _alternating(self, dim, value):
+        history = self._history.get(dim, [])
+        if not value:
+            return 0
+        if not history or not history[-1] or value == history[-1]:
+            return 1
+        if len(history) >= 2 and value == history[-2]:
+            return max(2, self._period_length[dim]) + 1
+        return 2
+
     def _alert(
-        self, values: Mapping[str, str], streaks: Mapping[str, int], timestamp: float | None
+        self, values: Mapping[str, str], streaks: Mapping[str, int], timestamp: float | None, result: str = ""
     ) -> AlertEvent | None:
         t = self.threshold
         if t <= 0:
             return None
         hits = [(streaks[d], d) for d in self.DIMENSIONS if streaks[d] >= t]
         if not hits:
+            for dim, value in values.items():
+                # Proxy actions with changing input need the result-pair
+                # check in observe; raw tool names alone are ambiguous.
+                if dim == "tool_calls" and (values["fingerprint"] or result):
+                    continue
+                if self._alternating(dim, value) >= max(4, t):
+                    return AlertEvent(kind=ALERT_LOOP_DETECTED, severity=SEVERITY_WARNING,
+                                      message=f"Loop detected: alternating {dim} (A-B-A-B).",
+                                      timestamp=time.time() if timestamp is None else timestamp,
+                                      details={"dimension": dim, "period": 2})
             return None
         count, dim = max(hits)
         label = self._LABELS[dim]
@@ -309,10 +366,15 @@ class LoopDetector:
         tool_calls: Any = None,
         error_signature: str | None = None,
         timestamp: float | None = None,
+        phase: str = "",
+        logical_id: str = "",
+        result: str = "",
     ) -> AlertEvent | None:
         """Would this upcoming request complete a loop? Does NOT update state."""
-        values = self._values(fingerprint, tool_calls, error_signature)
-        return self._alert(values, self._next(values), timestamp)
+        # Histories hold at most two entries per dimension. Run the same
+        # transition on a copy so gaps, outcomes and cycles agree with observe.
+        return deepcopy(self).observe(fingerprint, tool_calls, error_signature, timestamp,
+                                      phase, logical_id, result)
 
     def observe(
         self,
@@ -320,16 +382,68 @@ class LoopDetector:
         tool_calls: Any = None,
         error_signature: str | None = None,
         timestamp: float | None = None,
+        phase: str = "",
+        logical_id: str = "",
+        result: str = "",
     ) -> AlertEvent | None:
         """Record one completed request; returns a loop alert if a streak hit the threshold."""
         values = self._values(fingerprint, tool_calls, error_signature)
+        action = values["tool_calls"]
+        if phase == "finish":
+            # The pre-hook already counted this action. Its result is new.
+            values["tool_calls"] = ""
+        # A Claude text block is a gap only if the next turn starts
+        # without a tool block for this message. Persist across watch polls.
+        if self._pending_text and self._pending_text != logical_id:
+            self._history["tool_calls"] = []
+            self._streak["tool_calls"] = self._period_length["tool_calls"] = 0
+            self._last["tool_calls"] = ""
+        self._pending_text = logical_id if not values["tool_calls"] else ""
+        # Completed successes and changed outcomes interrupt blind retries.
+        # Keep the error stream independent so A/B failures still trip.
+        changed = values["error"] != self._last["error"]
+        prior = self._history.get("cycle")
+        if result.startswith("ok:") and (not prior or prior[-1][1] != result):
+            changed = True
+        if (phase == "finish" and not values["error"]) or (phase != "start" and changed):
+            for dim in ("tool_calls", "fingerprint"):
+                self._streak[dim] = self._period_length[dim] = 0
+                self._history[dim] = []
+                self._last[dim] = ""
         streaks = self._next(values)
-        self._streak = streaks
-        self._last = dict(values)
-        return self._alert(values, streaks, timestamp)
+        ignored = {"error"} if phase == "start" else (
+            {"tool_calls", "fingerprint"} if phase == "finish" else set())
+        if self._pending_text:
+            ignored.add("tool_calls")
+        alert = self._alert(values, streaks, timestamp, result)
+        for dim, value in values.items():
+            if dim not in ignored:
+                self._period_length[dim] = self._alternating(dim, value)
+                self._history[dim] = (self._history[dim] + [value])[-2:]
+                self._last[dim] = value
+                self._streak[dim] = streaks[dim]
+        # Hook finishes can be separated by transcript observations of the
+        # same actions. Keep their completed pairs independent of proxy pairs.
+        if phase == "start":
+            return alert
+        dimension = "hook_cycle" if phase == "finish" else "cycle"
+        pair = [action, result] if result and action else []
+        length = self._alternating(dimension, pair)
+        self._period_length[dimension] = length
+        cycle = (self._history.get(dimension, []) + [pair])[-2:] if pair else []
+        self._history[dimension] = cycle
+        if (not alert and self.threshold and length >= max(4, self.threshold)
+                and not all(row[1].startswith("ok:") for row in cycle)):
+            return AlertEvent(kind=ALERT_LOOP_DETECTED, severity=SEVERITY_WARNING,
+                              message="Loop detected: alternating tool results (A-B-A-B).",
+                              timestamp=time.time() if timestamp is None else timestamp,
+                              details={"dimension": "tool_calls", "period": 2})
+        return alert
 
     def reset(self) -> None:
-        """Forget all history."""
+        self._pending_text = ""
+        self._history = {d: [] for d in self.DIMENSIONS}
+        self._period_length = {d: 0 for d in self.DIMENSIONS}
         self._last = {d: "" for d in self.DIMENSIONS}
         self._streak = {d: 0 for d in self.DIMENSIONS}
 
@@ -337,6 +451,11 @@ class LoopDetector:
 # --------------------------------------------------------------------------- #
 # Cache avalanche detector
 # --------------------------------------------------------------------------- #
+
+
+def missed_cache_tokens(previous_reads: int, usage: UsageRecord) -> int:
+    """Bound the estimated drop by both prior reads and current prompt size."""
+    return max(0, min(previous_reads, usage.total_prompt_tokens) - usage.cache_read_tokens)
 
 
 class CacheAvalancheDetector:
@@ -371,6 +490,8 @@ class CacheAvalancheDetector:
         self.min_tokens = int(min_tokens)
         self.rebuild_streak = int(rebuild_streak)
         self.rebuild_threshold = int(rebuild_threshold if rebuild_threshold is not None else min_tokens)
+        self._reads = {}
+        self._totals: dict[str, int] = {}
         self._prev_ratio: dict[str, float] = {}
         self._rebuilds: dict[str, int] = {}
 
@@ -401,29 +522,34 @@ class CacheAvalancheDetector:
         model: str | None = "",
         timestamp: float | None = None,
         engine: "PricingEngine | None" = None,
+        bucket: str = "",
     ) -> list[AlertEvent]:
         """Feed one completed request; returns 0-2 ``cache_avalanche`` alerts."""
         total = usage.total_prompt_tokens
         if total < max(1, self.min_tokens):
             return []
         ts = time.time() if timestamp is None else timestamp
-        key = self._key(model)
+        key = bucket + self._key(model)
         ratio = usage.cache_hit_ratio
         alerts: list[AlertEvent] = []
 
-        pricing = engine.get_pricing(model) if engine is not None else None
-        mult = engine.effective_multiplier(model) if engine is not None else 1.0
-
         # (a) hit-rate cliff
         prev = self._prev_ratio.get(key)
+        previous_reads = self._reads.get(key, 0)
+        previous_total = self._totals.get(key)
+        # Older checkpoints only have the rounded floating-point ratio.
+        previous = (Fraction(previous_reads, previous_total) if previous_total
+                    else Fraction(str(prev or 0)))
+        self._reads[key] = usage.cache_read_tokens
+        self._totals[key] = total
         if (
             prev is not None
-            and prev >= self.min_prev_ratio
+            and previous >= Fraction(str(self.min_prev_ratio))
             and prev > 0
-            and ratio <= prev * (1.0 - self.drop_ratio)
+            and previous_reads > usage.cache_read_tokens
+            and Fraction(usage.cache_read_tokens, total) <= previous * (1 - Fraction(str(self.drop_ratio)))
         ):
-            expected_read = int(round(prev * total))
-            missed = max(0, expected_read - usage.cache_read_tokens)
+            missed = missed_cache_tokens(previous_reads, usage)
             details: dict[str, Any] = {
                 "subtype": "hit_rate_drop",
                 "model": model or "",
@@ -434,17 +560,8 @@ class CacheAvalancheDetector:
                 "cache_creation_tokens": usage.cache_creation_tokens,
                 "missed_cache_tokens": missed,
             }
-            if pricing is not None:
-                billed = usage.input_tokens + usage.cache_creation_tokens
-                eff = (
-                    (usage.input_tokens * pricing.input + usage.cache_creation_tokens * pricing.cache_write)
-                    / billed
-                    if billed > 0
-                    else pricing.input
-                )
-                details["estimated_extra_cost_usd"] = max(
-                    0.0, missed * (eff - pricing.cache_read) * mult / PER_MILLION
-                )
+            if engine is not None:
+                details["estimated_extra_cost_usd"] = engine.cache_miss_cost(model, missed)
             alerts.append(
                 AlertEvent(
                     kind=ALERT_CACHE_AVALANCHE,
@@ -476,14 +593,13 @@ class CacheAvalancheDetector:
                 "cache_read_tokens": usage.cache_read_tokens,
                 "prompt_tokens": total,
             }
-            if pricing is not None:
+            if engine is not None:
+                writes = engine.calculate(model, usage).cache_write_cost
+                # Price just the replacement reads at the same prompt length.
+                reads = UsageRecord(input_tokens=total - usage.cache_creation_tokens,
+                                    cache_read_tokens=usage.cache_creation_tokens)
                 details["estimated_extra_cost_usd"] = max(
-                    0.0,
-                    usage.cache_creation_tokens
-                    * (pricing.cache_write - pricing.cache_read)
-                    * mult
-                    / PER_MILLION,
-                )
+                    0.0, writes - engine.calculate(model, reads).cache_read_cost)
             alerts.append(
                 AlertEvent(
                     kind=ALERT_CACHE_AVALANCHE,
@@ -503,6 +619,8 @@ class CacheAvalancheDetector:
         self._rebuilds.clear()
         if clear_history:
             self._prev_ratio.clear()
+            self._reads.clear()
+            self._totals.clear()
 
 
 __all__ = [

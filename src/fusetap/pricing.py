@@ -36,10 +36,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
+from .ledger import NANO
 from .models import CostBreakdown, Provider, UsageRecord
 
 PER_MILLION = 1_000_000.0
@@ -76,11 +78,12 @@ def _p(inp: float, out: float, cr: float, cw: float) -> ModelPricing:
 # Built-in table. Keys are written human-style; they are normalized at load
 # time (dots -> dashes, lowercase) so "gpt-4.1" and "gpt-4-1" both match.
 # Anthropic cache_write = 5-minute TTL write (1.25x input).
-# OpenAI / Google have no explicit write premium -> cache_write = input.
+# OpenAI write lifetime premiums are applied to their explicit token subsets.
 # --------------------------------------------------------------------------- #
 
 BUILTIN_PRICING: dict[str, ModelPricing] = {
     # ---- Anthropic ----
+    "claude-opus-4-7": _p(5.00, 25.00, 0.50, 6.25),
     "claude-opus-4-6": _p(5.00, 25.00, 0.50, 6.25),
     "claude-opus-4-5": _p(5.00, 25.00, 0.50, 6.25),
     "claude-opus-4-1": _p(15.00, 75.00, 1.50, 18.75),
@@ -104,11 +107,13 @@ BUILTIN_PRICING: dict[str, ModelPricing] = {
     "gpt-5.1-codex": _p(1.25, 10.00, 0.125, 1.25),
     "gpt-5.1-codex-mini": _p(0.25, 2.00, 0.025, 0.25),
     "gpt-5.2": _p(1.75, 14.00, 0.175, 1.75),
+    "gpt-5.4": _p(2.50, 15.00, 0.25, 2.50),
     "gpt-4.1": _p(2.00, 8.00, 0.50, 2.00),
     "gpt-4.1-mini": _p(0.40, 1.60, 0.10, 0.40),
     "gpt-4.1-nano": _p(0.10, 0.40, 0.025, 0.10),
     "gpt-4o": _p(2.50, 10.00, 1.25, 2.50),
     "gpt-4o-mini": _p(0.15, 0.60, 0.075, 0.15),
+    "o1-mini": _p(1.10, 4.40, 0.55, 1.10),
     "o1": _p(15.00, 60.00, 7.50, 15.00),
     "o3": _p(2.00, 8.00, 0.50, 2.00),
     "o3-pro": _p(20.00, 80.00, 20.00, 20.00),
@@ -150,7 +155,7 @@ _FAMILY_FALLBACKS: tuple[tuple[tuple[str, ...], str], ...] = (
 _DATE_SUFFIX_RES = (
     re.compile(r"-\d{8}$"),  # -20250514
     re.compile(r"-\d{4}-\d{2}-\d{2}$"),  # -2024-08-06
-    re.compile(r"-v\d+(:\d+)?$"),  # bedrock -v1:0
+    re.compile(r"-v\d+:\d+$"),  # bedrock -v1:0
     re.compile(r"-latest$"),
 )
 _BEDROCK_PREFIX_RE = re.compile(r"^(?:[a-z]{2}\.)?(?:anthropic|openai|google|meta|amazon)\.")
@@ -213,16 +218,28 @@ def infer_provider(model: str | None = "", endpoint: str | None = "") -> Provide
     return Provider.UNKNOWN
 
 
+def _price_number(value: Any, key: str) -> float:
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"invalid pricing {key}") from exc
+    if isinstance(value, bool) or not math.isfinite(number) or number < 0:
+        raise ValueError(f"invalid pricing {key}")
+    if key == "multiplier" and number == 0:
+        raise ValueError("pricing multiplier must be positive")
+    return number
+
+
+def _validate_tokens(*counts: int) -> None:
+    if any(type(n) is not int or not 0 <= n < 2**63 for n in counts):
+        raise ValueError("token counts must be nonnegative 64-bit integers")
+
+
 def _parse_pricing_entry(entry: Mapping[str, Any], base: ModelPricing | None) -> ModelPricing | None:
     """Build a ``ModelPricing`` from an override entry, merging onto ``base``."""
     def num(key: str) -> float | None:
         v = entry.get(key)
-        if v is None or isinstance(v, bool):
-            return None
-        try:
-            return float(v)
-        except (TypeError, ValueError):
-            return None
+        return None if v is None else _price_number(v, key)
 
     inp, out, cr, cw, mult = (num(k) for k in (*RATE_KEYS, "multiplier"))
     if base is None:
@@ -285,6 +302,7 @@ class PricingEngine:
         self.table: dict[str, ModelPricing] = {
             normalize_model_name(k): v for k, v in BUILTIN_PRICING.items()
         }
+        self._long_context = {"gemini-2-5-pro": _p(2.50, 15.00, 0.25, 2.50)}
         self.default: ModelPricing = DEFAULT_PRICING
         self.multiplier: float = 1.0
         self.sources: list[str] = ["builtin"]
@@ -310,7 +328,7 @@ class PricingEngine:
             self.apply_overrides(overrides)
             self.sources.append("overrides")
         if multiplier is not None:
-            self.multiplier = float(multiplier)
+            self.multiplier = _price_number(multiplier, "multiplier")
         if load_env:
             env_mult = os.environ.get("FUSETAP_PRICE_MULTIPLIER")
             if env_mult:
@@ -320,19 +338,23 @@ class PricingEngine:
                 except ValueError:
                     self.errors.append(f"FUSETAP_PRICE_MULTIPLIER: invalid float {env_mult!r}")
 
-    # ------------------------------------------------------------------ #
+        _price_number(self.multiplier, "multiplier")
 
     def apply_overrides(self, data: Mapping[str, Any]) -> None:
         """Merge an override dict (see module docstring) into this engine."""
         if not isinstance(data, Mapping):
             raise ValueError("pricing overrides must be a JSON object")
+        # Stage the complete change so an invalid later entry cannot leave
+        # previously processed prices or multipliers installed.
+        table, tiers = self.table.copy(), self._long_context.copy()
+        multiplier, default_price = self.multiplier, self.default
         if data.get("multiplier") is not None:
-            self.multiplier = float(data["multiplier"])
+            multiplier = _price_number(data["multiplier"], "multiplier")
         default = data.get("default")
         if isinstance(default, Mapping):
             parsed = _parse_pricing_entry(default, self.default)
             if parsed is not None:
-                self.default = parsed
+                default_price = parsed
         entries: dict[str, Any] = {}
         models = data.get("models")
         if isinstance(models, Mapping):
@@ -346,36 +368,48 @@ class PricingEngine:
             key = normalize_model_name(raw_name)
             if not key:
                 continue
-            base = self.table.get(key)
+            base = table.get(key)
             parsed = _parse_pricing_entry(entry, base)
             if parsed is not None:
-                self.table[key] = parsed
+                table[key] = parsed
+                if key in tiers:
+                    tiers[key] = _parse_pricing_entry(entry, tiers[key])
+        self.table, self._long_context = table, tiers
+        self.multiplier, self.default = multiplier, default_price
 
     def resolve(self, model: str | None) -> tuple[str, ModelPricing, bool]:
         """Return ``(pricing_key, pricing, is_fallback)`` for ``model``.
 
-        Matching: exact normalized key, else the longest table key that is a
-        prefix of the name on a ``-`` boundary, else a family keyword fallback,
-        else the default (Sonnet-class) rate.
+        Only exact normalized keys and recognized aliases are authoritative.
+        Other versions and variants use family or default pricing estimates.
         """
         name = normalize_model_name(model)
         if name in self.table:
             return name, self.table[name], False
-        best: str | None = None
-        for key in self.table:
-            if name.startswith(key) and name[len(key)] == "-":
-                if best is None or len(key) > len(best):
-                    best = key
-        if best is not None:
-            return best, self.table[best], False
+        if name in ("gemini-3-pro-preview", "gemini-3-flash-preview"):
+            key = name.removesuffix("-preview")
+            return key, self.table[key], False
+        modifiers = {"mini", "nano", "flash", "pro", "lite"}
+        specs = modifiers.intersection(name.split("-"))
+
+        def compatible(key):
+            return specs == modifiers.intersection(key.split("-"))
+
         for keywords, key in _FAMILY_FALLBACKS:
-            if name and all(k in name for k in keywords) and key in self.table:
+            if compatible(key) and name and all(k in name for k in keywords) and key in self.table:
                 return key, self.table[key], True
         return "default", self.default, True
 
-    def get_pricing(self, model: str | None) -> ModelPricing:
-        """Shortcut for ``resolve(model)[1]``."""
-        return self.resolve(model)[1]
+    def _rates(self, model: str | None, prompt_tokens: int) -> tuple[str, ModelPricing, bool]:
+        key, price, fallback = self.resolve(model)
+        if prompt_tokens > 200_000:
+            price = self._long_context.get(key, price)
+        return key, price, fallback
+
+    def get_pricing(self, model: str | None, *, prompt_tokens: int = 0) -> ModelPricing:
+        """Return rates for the entire request at the given prompt size."""
+        _validate_tokens(prompt_tokens)
+        return self._rates(model, prompt_tokens)[1]
 
     def effective_multiplier(self, model: str | None) -> float:
         """Per-model multiplier if set, else the global multiplier."""
@@ -384,29 +418,52 @@ class PricingEngine:
 
     def calculate(self, model: str | None, usage: UsageRecord) -> CostBreakdown:
         """Compute the USD ``CostBreakdown`` for ``usage`` on ``model``."""
-        key, p, fallback = self.resolve(model)
+        _validate_tokens(*usage.to_dict().values())
+        key, p, fallback = self._rates(model, usage.total_prompt_tokens)
         m = p.multiplier if p.multiplier is not None else self.multiplier
         f = m / PER_MILLION
         input_cost = usage.input_tokens * p.input * f
         output_cost = usage.output_tokens * p.output * f
         cache_read_cost = usage.cache_read_tokens * p.cache_read * f
-        cache_write_cost = usage.cache_creation_tokens * p.cache_write * f
+        hour = min(usage.cache_write_1h_tokens, usage.cache_creation_tokens)
+        remaining = usage.cache_creation_tokens - hour
+        short, long = usage.cache_write_30m_tokens, usage.cache_write_12h_tokens
+        if short + long > remaining:
+            raise ValueError("cache write lifetimes exceed total writes")
+        cache_write_cost = ((remaining - short - long) * p.cache_write
+                            + (hour * 2 + short * 1.25 + long * 2.5) * p.input) * f
         total = input_cost + output_cost + cache_read_cost + cache_write_cost
         savings = (
             usage.cache_read_tokens * (p.input - p.cache_read)
-            - usage.cache_creation_tokens * (p.cache_write - p.input)
-        ) * f
+            + usage.cache_creation_tokens * p.input
+        ) * f - cache_write_cost
+        if not 0 <= total * NANO < 2**63 or not math.isfinite(savings):
+            raise ValueError("invalid calculated cost")
         return CostBreakdown(
             input_cost=input_cost,
             output_cost=output_cost,
             cache_read_cost=cache_read_cost,
             cache_write_cost=cache_write_cost,
-            total_cost=total,
+            # Model and turn totals must sum the same per-request amounts
+            # that the ledger confirms. Preserve full precision on components.
+            total_cost=round(total * NANO) / NANO,
             cache_savings=savings,
             pricing_model=key,
             multiplier=m,
             fallback=fallback,
         )
+
+    def cache_miss_cost(self, model: str | None, tokens: int, *, prompt_tokens: int | None = None) -> float:
+        """Lower bound at input minus cache-read rates, excluding cache-write premiums."""
+        prompt = tokens if prompt_tokens is None else prompt_tokens
+        _validate_tokens(tokens, prompt)
+        _, price, fallback = self._rates(model, prompt)
+        if fallback or tokens <= 0 or price.input <= price.cache_read:
+            return 0.0
+        cost = tokens * (price.input - price.cache_read) * self.effective_multiplier(model) / PER_MILLION
+        if not math.isfinite(cost):
+            raise ValueError("invalid cache miss cost")
+        return cost
 
     def estimate_cost(
         self, model: str | None, input_tokens: int = 0, output_tokens: int = 0
@@ -420,8 +477,9 @@ class PricingEngine:
         """Return a shallow copy with a different global multiplier."""
         clone = PricingEngine.__new__(PricingEngine)
         clone.table = dict(self.table)
+        clone._long_context = self._long_context.copy()
         clone.default = replace(self.default)
-        clone.multiplier = float(multiplier)
+        clone.multiplier = _price_number(multiplier, "multiplier")
         clone.sources = [*self.sources, "with_multiplier"]
         clone.errors = list(self.errors)
         return clone

@@ -1,0 +1,57 @@
+name: FuseTap release gates
+on: [push, pull_request]
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Clean base install without proxy extras
+        run: |
+          python -m venv "$RUNNER_TEMP/base"
+          source "$RUNNER_TEMP/base/bin/activate"
+          python -m pip install .
+          python - <<'PY'
+          from importlib.util import find_spec
+          for name in ("httpx", "h11", "httpcore", "anyio"):
+              assert find_spec(name) is None, name
+          PY
+          export FUSETAP_HOME="$RUNNER_TEMP/base-home"
+          fusetap demo --session smoke --json
+          fusetap status smoke
+          fusetap receipt smoke
+          fusetap export smoke -o "$RUNNER_TEMP/smoke.jsonl"
+          test -s "$RUNNER_TEMP/smoke.jsonl"
+          fusetap hook --session smoke-hook < tests/golden/hook.json
+          fusetap watch tests/golden/claude.jsonl --session smoke-watch
+          rc=0
+          timeout 10 fusetap proxy --port 0 2>"$RUNNER_TEMP/proxy.err" || rc=$?
+          test "$rc" = 1
+          grep -F 'fusetap[proxy]' "$RUNNER_TEMP/proxy.err"
+          ! grep -F 'Traceback' "$RUNNER_TEMP/proxy.err"
+      - run: python -m pip install '.[dev]'
+      - name: D1 cold-start gate
+        run: |
+          python - <<'PY'
+          import importlib
+          import sys
+          forbidden = {"httpx", "h11", "httpcore", "anyio"}
+          for name in ("cli", "watcher", "receipt", "storage", "breaker", "detector",
+                       "prefix", "pricing", "models", "ledger", "control", "proxy"):
+              importlib.import_module("fusetap." + name)
+              assert not forbidden.intersection(sys.modules), name
+          PY
+          pytest -q tests/v2/test_cli_reports.py -k d1_cold_start
+      - name: WAL fault-injection & stress gate
+        run: pytest -q tests/v2/test_storage_fault_injection.py tests/v2/test_sqlite_wal_stress.py tests/v2/test_phase3_stress_and_perf.py
+      - name: Golden fixtures & docs contract gate
+        run: pytest -q tests/v2/test_golden.py tests/v2/test_docs_contract.py
+      - name: Full suite
+        run: pytest -q
