@@ -360,6 +360,11 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
         req_w, tok_w, cost_w, share_w = 4, 7, 9, 6
     else:
         req_w, tok_w, cost_w, share_w = 3, 6, 8, 6
+    if summary.model_breakdown:
+        digits = max(len(str(int(stats.get("requests", 0)))) for stats in summary.model_breakdown.values())
+        # Reserve four model characters and four column separators.
+        available = inner - tok_w - cost_w - share_w - 8
+        req_w = max(req_w, min(digits, available))
     fixed_mb = req_w + tok_w + cost_w + share_w + 4
     model_w = max(4, inner - fixed_mb)
 

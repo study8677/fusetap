@@ -38,6 +38,21 @@ def _assert_strict_ascii_box(rendered: str, width: int) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("width", [44, 47, 48, 60])
+def test_model_request_counts(width):
+    counts = [999, 1000, 1999, 9999, 10000]
+    summary = SessionSummary(
+        session_id="many-requests",
+        request_count=sum(counts),
+        model_breakdown={f"m{i}": {"requests": n} for i, n in enumerate(counts)},
+    )
+    lines = _assert_strict_ascii_box(render_receipt(summary, width=width), width)
+    header = next(line for line in lines if "TOKENS" in line and "REQ" in line)
+    end = header.index("REQ") + 3
+    rows = [line for line in lines if line.startswith("| m")]
+    assert [row[end - 5:end] for row in rows] == [f"{n:5d}" for n in reversed(counts)]
+
+
 class TestReceiptRendering:
     """Verify strict column width & printable ASCII invariants across widths and edge cases."""
 
