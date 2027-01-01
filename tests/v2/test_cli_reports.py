@@ -217,3 +217,12 @@ def test_latest_session_accepts_embedded_id(cli, tmp_path, source):
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout) == latest
         failed(cli(command, sid))
+
+
+def test_reset_preserves_status_spend_precision(cli):
+    SessionStore(get_fusetap_dir(), "s").record("usage_observed", "one", 1_234_567)
+    status = cli("status", "s")
+    reset = cli("reset", "s")
+    assert status.returncode == reset.returncode == 0
+    assert "$0.001234567" in status.stdout
+    assert "total spend: $0.001234567" in reset.stdout
