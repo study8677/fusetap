@@ -49,6 +49,26 @@ class TestReceiptRendering:
         assert any("FUSETAP" in line for line in lines)
         assert any("TRIPPED" in line for line in lines)
 
+    @pytest.mark.parametrize("width", [44, 47, 48, 60])
+    def test_model_token_units_survive_rounding(self, width: int) -> None:
+        expected = {
+            123: "123",
+            12_300: "12.3k",
+            999_900: "999.9k",
+            999_999: "1.00M",
+            99_999_999: "100.0M" if width < 48 else "100.00M",
+            999_999_999: "1.00B",
+            1_230_000_000: "1.23B",
+        }
+        for count, label in expected.items():
+            summary = SessionSummary(
+                session_id="rounding",
+                model_breakdown={"sample": {"requests": 1, "input_tokens": count}},
+            )
+            lines = _assert_strict_ascii_box(render_receipt(summary, width=width), width)
+            row = next(line for line in lines if "sample" in line)
+            assert row.split()[3] == label
+
     @pytest.mark.parametrize("width", [44, 60, 80])
     def test_receipt_edge_cases_empty_long_names_unicode_and_warn_only(
         self, width: int
@@ -272,24 +292,3 @@ class TestCLI:
         _assert_strict_ascii_box(proc.stdout.strip(), 60)
         # --no-save must not create any session files in FUSETAP_HOME
         assert not (tmp_path / "subproc_home").exists()
-
-
-@pytest.mark.parametrize("width", [44, 47, 48, 60])
-def test_model_token_units_survive_rounding(width):
-    expected = {
-        123: "123",
-        12_300: "12.3k",
-        999_900: "999.9k",
-        999_999: "1.00M",
-        99_999_999: "100.0M" if width < 48 else "100.00M",
-        999_999_999: "1.00B",
-        1_230_000_000: "1.23B",
-    }
-    for count, label in expected.items():
-        summary = SessionSummary(
-            session_id="rounding",
-            model_breakdown={"sample": {"requests": 1, "input_tokens": count}},
-        )
-        lines = _assert_strict_ascii_box(render_receipt(summary, width=width), width)
-        row = next(line for line in lines if "sample" in line)
-        assert row.split()[3] == label
