@@ -280,7 +280,6 @@ class TestCompactPercentages:
     @pytest.mark.parametrize("width", [44, 48, 50, 60])
     def test_share_and_cache_100_percent_and_fractional(self, width: int) -> None:
         inner = width - 4
-        expected_share_100 = "100.0%" if inner >= 44 else "100%"
         expected_cache_100 = "100.0%" if inner >= 46 else "100%"
 
         summary = SessionSummary(
@@ -299,15 +298,15 @@ class TestCompactPercentages:
         rendered = render_receipt(summary, width=width)
         lines = _assert_strict_ascii_box(rendered, width)
         assert "100.." not in rendered
-        assert any(expected_share_100 in line for line in lines)
-        assert any(expected_cache_100 in line for line in lines)
+        share_row = next(line for line in lines if "model-a" in line)
+        assert share_row.endswith(" 100.0% |")
+        cache_row = next(line for line in lines if line.startswith(("| #1 ", "| #01 ")))
+        assert f" {expected_cache_100} " in cache_row
         assert any("52.5%" in line for line in lines)
         assert any("0.0%" in line for line in lines)
 
     @pytest.mark.parametrize("width", [44, 48, 50, 60])
     def test_request_share_fallback_when_total_cost_zero(self, width: int) -> None:
-        inner = width - 4
-        expected_share_100 = "100.0%" if inner >= 44 else "100%"
         summary = SessionSummary(
             session_id="req-share-fallback",
             request_count=3,
@@ -319,4 +318,5 @@ class TestCompactPercentages:
         rendered = render_receipt(summary, width=width)
         lines = _assert_strict_ascii_box(rendered, width)
         assert "100.." not in rendered
-        assert any(expected_share_100 in line for line in lines)
+        share_row = next(line for line in lines if "model-a" in line)
+        assert share_row.endswith(" 100.0% |")
