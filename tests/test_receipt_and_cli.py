@@ -300,10 +300,11 @@ class TestCompactPercentages:
         assert "100.." not in rendered
         share_row = next(line for line in lines if "model-a" in line)
         assert share_row.endswith(" 100.0% |")
-        cache_row = next(line for line in lines if line.startswith(("| #1 ", "| #01 ")))
-        assert f" {expected_cache_100} " in cache_row
-        assert any("52.5%" in line for line in lines)
-        assert any("0.0%" in line for line in lines)
+        # Compare each turn's whole CACHE cell: "0.0%" is also a substring of "100.0%".
+        for turn, expected in ((1, expected_cache_100), (2, "52.5%"), (3, "0.0%")):
+            row = next(line for line in lines if line.startswith((f"| #{turn} ", f"| #{turn:02d} ")))
+            _turn, _model, _cost, cache, _tag = row.strip("| ").split()
+            assert cache == expected
 
     @pytest.mark.parametrize("width", [44, 48, 50, 60])
     def test_request_share_fallback_when_total_cost_zero(self, width: int) -> None:
