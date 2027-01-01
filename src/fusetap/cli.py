@@ -37,6 +37,7 @@ from .ledger import (
 from .models import FuseConfig
 from .pricing import PricingEngine
 from .receipt import (
+    _fmt_usd,
     generate_demo_session,
     render_receipt,
     render_sessions_table,
@@ -375,7 +376,7 @@ def _cmd_reset(args: argparse.Namespace) -> int:
     state = reset_session(sid, args.home)
     print(
         f"Fuse reset for session '{state.session_id}' "
-        f"(status: ARMED, resets: {state.reset_count}, total spend: ${state.total_cost_usd:.4f})."
+        f"(status: ARMED, resets: {state.reset_count}, total spend: {_fmt_usd(state.total_cost_usd)})."
     )
     return 0
 
