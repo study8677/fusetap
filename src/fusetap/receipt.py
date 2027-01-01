@@ -229,17 +229,23 @@ def _savings(amount):
     return f"{_fmt_usd(-amount)} cache overhead" if amount < 0 else f"{_fmt_usd(amount)} saved"
 
 
-def _fmt_compact_tokens(count: int) -> str:
+def _fmt_compact_tokens(count: int, width: int | None = None) -> str:
     n = max(0, int(count))
     if n < 1_000:
         return str(n)
-    if n < 1_000_000:
+    if round(n / 1_000, 1) < 1_000:
         return f"{n / 1_000:.1f}k"
-    if n < 100_000_000:
-        return f"{n / 1_000_000:.2f}M"
-    if n < 1_000_000_000:
-        return f"{n / 1_000_000:.1f}M"
-    return f"{n / 1_000_000_000:.2f}B"
+    if round(n / 1_000_000, 1) < 1_000:
+        value, unit = n / 1_000_000, "M"
+        precision = 2 if n < 100_000_000 else 1
+    else:
+        value, unit, precision = n / 1_000_000_000, "B", 2
+
+    label = f"{value:.{precision}f}{unit}"
+    while width is not None and len(label) > width and precision:
+        precision -= 1
+        label = f"{value:.{precision}f}{unit}"
+    return label
 
 
 def _fmt_tokens_with_compact(count: int, max_len: int = 24) -> str:
@@ -402,7 +408,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
             row_str = (
                 f"{_abbrev_model(raw_model, model_w).ljust(model_w)} "
                 f"{_trunc(str(reqs), req_w).rjust(req_w)} "
-                f"{_trunc(_fmt_compact_tokens(tot_tok), tok_w).rjust(tok_w)} "
+                f"{_trunc(_fmt_compact_tokens(tot_tok, tok_w), tok_w).rjust(tok_w)} "
                 f"{_fit_usd(cost_usd, cost_w).rjust(cost_w)} "
                 f"{_trunc(f'{share:.1f}%', share_w).rjust(share_w)}"
             )
