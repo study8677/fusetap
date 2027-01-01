@@ -474,6 +474,12 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
         turn_w, t_cost_w, cache_w, tag_w = 4, 9, 6, 11
     else:
         turn_w, t_cost_w, cache_w, tag_w = 3, 8, 5, 11
+    top_four = list(summary.top_turns or [])[:4]
+    if top_four:
+        label_width = max(len(f"#{int(turn.get('index', 0)) + 1}") for turn in top_four)
+        # Leave space for the model name and four separators.
+        available = inner - t_cost_w - cache_w - tag_w - 8
+        turn_w = max(turn_w, min(label_width, available))
     fixed_tb = turn_w + t_cost_w + cache_w + tag_w + 4
     t_model_w = max(4, inner - fixed_tb)
 
@@ -487,7 +493,6 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
     lines.append(_row(tb_header, w))
     lines.append(_row("." * inner, w))
 
-    top_four = list(summary.top_turns or [])[:4]
     if top_four:
         for turn in top_four:
             turn_num = int(turn.get("index", 0)) + 1
