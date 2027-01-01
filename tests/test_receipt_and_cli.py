@@ -272,3 +272,52 @@ class TestCLI:
         _assert_strict_ascii_box(proc.stdout.strip(), 60)
         # --no-save must not create any session files in FUSETAP_HOME
         assert not (tmp_path / "subproc_home").exists()
+
+
+class TestCompactPercentages:
+    """Keep 100% shares and cache rates readable when columns narrow at compact widths."""
+
+    @pytest.mark.parametrize("width", [44, 48, 50, 60])
+    def test_share_and_cache_100_percent_and_fractional(self, width: int) -> None:
+        inner = width - 4
+        expected_cache_100 = "100.0%" if inner >= 46 else "100%"
+
+        summary = SessionSummary(
+            session_id="pct-check",
+            request_count=2,
+            total_cost_usd=1.0,
+            model_breakdown={
+                "model-a": {"requests": 2, "cost_usd": 1.0, "input_tokens": 100},
+            },
+            top_turns=[
+                {"index": 0, "model": "model-a", "cost_usd": 0.5, "cache_hit_rate": 1.0, "alerts": []},
+                {"index": 1, "model": "model-a", "cost_usd": 0.3, "cache_hit_rate": 0.525, "alerts": []},
+                {"index": 2, "model": "model-a", "cost_usd": 0.2, "cache_hit_rate": 0.0, "alerts": []},
+            ],
+        )
+        rendered = render_receipt(summary, width=width)
+        lines = _assert_strict_ascii_box(rendered, width)
+        assert "100.." not in rendered
+        share_row = next(line for line in lines if "model-a" in line)
+        assert share_row.endswith(" 100.0% |")
+        # Compare each turn's whole CACHE cell: "0.0%" is also a substring of "100.0%".
+        for turn, expected in ((1, expected_cache_100), (2, "52.5%"), (3, "0.0%")):
+            row = next(line for line in lines if line.startswith((f"| #{turn} ", f"| #{turn:02d} ")))
+            _turn, _model, _cost, cache, _tag = row.strip("| ").split()
+            assert cache == expected
+
+    @pytest.mark.parametrize("width", [44, 48, 50, 60])
+    def test_request_share_fallback_when_total_cost_zero(self, width: int) -> None:
+        summary = SessionSummary(
+            session_id="req-share-fallback",
+            request_count=3,
+            total_cost_usd=0.0,
+            model_breakdown={
+                "model-a": {"requests": 3, "cost_usd": 0.0, "input_tokens": 100},
+            },
+        )
+        rendered = render_receipt(summary, width=width)
+        lines = _assert_strict_ascii_box(rendered, width)
+        assert "100.." not in rendered
+        share_row = next(line for line in lines if "model-a" in line)
+        assert share_row.endswith(" 100.0% |")

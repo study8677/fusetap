@@ -70,6 +70,17 @@ def _trunc(text: str, max_len: int) -> str:
     return clean[: max_len - 2] + ".."
 
 
+def _fmt_pct(pct: float, max_len: int) -> str:
+    """Format a percentage to fit ``max_len``, dropping ``.0`` before truncating ``100.0%``."""
+    text = f"{pct:.1f}%"
+    if len(text) <= max_len:
+        return text
+    compact = f"{pct:.0f}%"
+    if len(compact) <= max_len:
+        return compact
+    return _trunc(compact, max_len)
+
+
 def _rule(width: int, ch: str = "-") -> str:
     """Horizontal border line of exact ``width``."""
     fill = (_ascii_clean(ch) or "-")[0]
@@ -404,7 +415,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
                 f"{_trunc(str(reqs), req_w).rjust(req_w)} "
                 f"{_trunc(_fmt_compact_tokens(tot_tok), tok_w).rjust(tok_w)} "
                 f"{_fit_usd(cost_usd, cost_w).rjust(cost_w)} "
-                f"{_trunc(f'{share:.1f}%', share_w).rjust(share_w)}"
+                f"{_fmt_pct(share, share_w).rjust(share_w)}"
             )
             lines.append(_row(row_str, w))
     else:
@@ -500,7 +511,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
                 f"{_trunc(turn_label, turn_w).ljust(turn_w)} "
                 f"{t_model.ljust(t_model_w)} "
                 f"{_trunc(t_cost, t_cost_w).rjust(t_cost_w)} "
-                f"{_trunc(f'{t_hit:.1f}%', cache_w).rjust(cache_w)} "
+                f"{_fmt_pct(t_hit, cache_w).rjust(cache_w)} "
                 f"{_trunc(t_tag, tag_w).rjust(tag_w)}"
             )
             lines.append(_row(t_row, w))
