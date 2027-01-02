@@ -8,6 +8,7 @@ and screenshots.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import textwrap
 from datetime import datetime, timezone
@@ -285,6 +286,82 @@ def _abbrev_model(model: str, max_len: int) -> str:
     return _trunc(stripped, max_len)
 
 
+def _model_labels(models: list[str], max_len: int) -> dict[str, str]:
+    """Return stable, printable display labels for model cost rows.
+
+    Noncolliding models keep their existing :func:`_abbrev_model` label. Models
+    whose abbreviated labels collide expand their slash-separated prefix and, if
+    still ambiguous within ``max_len``, append a short deterministic digest.
+    """
+    unique = sorted(dict.fromkeys(models))
+    labels = {m: _abbrev_model(m, max_len) for m in unique}
+    counts: dict[str, int] = {}
+    for label in labels.values():
+        counts[label] = counts.get(label, 0) + 1
+
+    reserved = {label for label, count in counts.items() if count == 1}
+    groups: dict[str, list[str]] = {}
+    for model, label in labels.items():
+        if counts[label] > 1:
+            groups.setdefault(label, []).append(model)
+
+    def _pick_candidates(raw_map: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for m, raw in raw_map.items():
+            if len(raw) <= max_len:
+                out[m] = raw
+            else:
+                stripped = _DATE_SUFFIX_RE.sub("", raw)
+                out[m] = _trunc(stripped, max_len)
+        return out
+
+    for base_label in sorted(groups):
+        group = groups[base_label]
+        cleaned = {m: _ascii_clean(m or "unknown").strip() for m in group}
+        parts = {m: cleaned[m].split("/") for m in group}
+        max_parts = max(len(p) for p in parts.values())
+
+        candidates = {m: cleaned[m] for m in group}
+        resolved: dict[str, str] | None = None
+        for depth in range(2, max_parts + 1):
+            trial_raw = {m: "/".join(parts[m][-depth:]) for m in group}
+            trial = _pick_candidates(trial_raw)
+            if len(set(trial.values())) == len(group) and not reserved.intersection(trial.values()):
+                resolved = trial
+                break
+            candidates = trial_raw
+
+        if resolved is None:
+            trial = _pick_candidates(candidates)
+            if len(set(trial.values())) == len(group) and not reserved.intersection(trial.values()):
+                resolved = trial
+
+        if resolved is None:
+            tag_start = min(3, max(1, max_len))
+            for tag_len in range(tag_start, max_len + 1):
+                trial = {}
+                for m in group:
+                    digest = hashlib.sha256(m.encode("utf-8")).hexdigest()[:tag_len]
+                    if max_len <= tag_len:
+                        trial[m] = digest[:max_len]
+                    elif max_len == tag_len + 1:
+                        trial[m] = f"#{digest}"
+                    else:
+                        trial[m] = f"{_trunc(candidates[m], max_len - tag_len - 1)}#{digest}"
+                if len(set(trial.values())) == len(group) and not reserved.intersection(trial.values()):
+                    resolved = trial
+                    break
+
+        if resolved is None:
+            resolved = {m: _trunc(cleaned[m], max_len) for m in group}
+
+        for m, label in resolved.items():
+            labels[m] = label
+            reserved.add(label)
+
+    return labels
+
+
 def _breaker_status_text(summary: SessionSummary) -> str:
     fs = summary.fuse_state
     if fs is None:
@@ -379,6 +456,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
             summary.model_breakdown.items(),
             key=lambda kv: (-float(kv[1].get("cost_usd", 0.0)), -int(kv[1].get("requests", 0)), kv[0]),
         )
+        model_labels = _model_labels([raw_model for raw_model, _ in sorted_models], model_w)
         for raw_model, stats in sorted_models:
             reqs = int(stats.get("requests", 0))
             nanos = round(float(stats.get("cost_usd", 0.0)) * NANO)
@@ -400,7 +478,7 @@ def render_receipt(summary: SessionSummary, *, width: int = 60, base_dir=None) -
             else:
                 share = 0.0
             row_str = (
-                f"{_abbrev_model(raw_model, model_w).ljust(model_w)} "
+                f"{model_labels[raw_model].ljust(model_w)} "
                 f"{_trunc(str(reqs), req_w).rjust(req_w)} "
                 f"{_trunc(_fmt_compact_tokens(tot_tok), tok_w).rjust(tok_w)} "
                 f"{_fit_usd(cost_usd, cost_w).rjust(cost_w)} "

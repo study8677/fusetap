@@ -15,6 +15,7 @@ from fusetap import __version__
 from fusetap.cli import main
 from fusetap.models import FuseReason, FuseState, SessionSummary
 from fusetap.receipt import (
+    _abbrev_model,
     generate_demo_session,
     render_receipt,
     render_sessions_table,
@@ -106,6 +107,128 @@ class TestReceiptRendering:
         )
         tricky_lines = _assert_strict_ascii_box(render_receipt(tricky, width=width), width)
         assert any("WARN-ONLY" in line for line in tricky_lines)
+
+    @pytest.mark.parametrize("width", [44, 60])
+    def test_receipt_disambiguates_colliding_model_names(self, width: int) -> None:
+        forward_models = {
+            "east/demo-small": {
+                "requests": 2,
+                "cost_usd": 0.8,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+            },
+            "west/demo-small": {
+                "requests": 1,
+                "cost_usd": 0.4,
+                "input_tokens": 500,
+                "output_tokens": 100,
+            },
+            "solo/demo-other": {
+                "requests": 3,
+                "cost_usd": 1.2,
+                "input_tokens": 2000,
+                "output_tokens": 400,
+            },
+        }
+        reversed_models = dict(reversed(list(forward_models.items())))
+
+        def _model_rows(models: dict[str, dict[str, float | int]]) -> list[str]:
+            summary = SessionSummary(
+                session_id="model-collision",
+                request_count=6,
+                total_cost_usd=2.4,
+                model_breakdown=models,
+            )
+            rendered = render_receipt(summary, width=width)
+            _assert_strict_ascii_box(rendered, width)
+            section = rendered.split("MODEL BREAKDOWN", 1)[1].split("TOKEN & COST SUMMARY", 1)[0]
+            return [
+                line for line in section.splitlines() if line.startswith("| ") and line.endswith(" |") and "..." not in line
+            ][1:]
+
+        forward_rows = _model_rows(forward_models)
+        reversed_rows = _model_rows(reversed_models)
+        assert forward_rows == reversed_rows
+        assert len(forward_rows) == 3
+
+        inner = width - 4
+        fixed_mb = (4 + 7 + 9 + 6 + 4) if inner >= 44 else (3 + 6 + 8 + 6 + 4)
+        model_w = max(4, inner - fixed_mb)
+        labels = [row[2 : 2 + model_w].rstrip() for row in forward_rows]
+
+        # Sorting stays by descending cost: solo/demo-other ($1.20), east ($0.80), west ($0.40).
+        assert labels[0] == _abbrev_model("solo/demo-other", model_w)
+        assert labels[0] == "demo-other"
+        assert labels[1] != labels[2]
+        assert len(set(labels)) == 3
+        assert labels[1].startswith("east/") and labels[2].startswith("west/")
+        assert "50.0%" in forward_rows[0] and "$1.2000" in forward_rows[0]
+        assert "33.3%" in forward_rows[1] and "$0.8000" in forward_rows[1]
+        assert "16.7%" in forward_rows[2] and "$0.4000" in forward_rows[2]
+
+    def test_receipt_disambiguates_long_shared_prefix_models_at_width_44(self) -> None:
+        summary = SessionSummary(
+            session_id="deep-collision",
+            request_count=2,
+            total_cost_usd=0.6,
+            model_breakdown={
+                "same-prefix-east/demo-small": {"requests": 1, "cost_usd": 0.4, "input_tokens": 100},
+                "same-prefix-west/demo-small": {"requests": 1, "cost_usd": 0.2, "input_tokens": 100},
+            },
+        )
+        rendered = render_receipt(summary, width=44)
+        _assert_strict_ascii_box(rendered, 44)
+        section = rendered.split("MODEL BREAKDOWN", 1)[1].split("TOKEN & COST SUMMARY", 1)[0]
+        rows = [
+            line for line in section.splitlines() if line.startswith("| ") and line.endswith(" |") and "..." not in line
+        ][1:]
+        assert len(rows) == 2
+        labels = [row[2:15].rstrip() for row in rows]
+        assert labels[0] != labels[1]
+        assert all(len(label) <= 13 for label in labels)
+        assert "$0.4000" in rows[0] and "66.7%" in rows[0]
+        assert "$0.2000" in rows[1] and "33.3%" in rows[1]
+
+    @pytest.mark.parametrize("width", [44, 60])
+    def test_receipt_disambiguates_non_ascii_colliding_models(self, width: int) -> None:
+        forward_models = {
+            "东/demo-small": {"requests": 2, "cost_usd": 0.8, "input_tokens": 1000},
+            "西/demo-small": {"requests": 1, "cost_usd": 0.4, "input_tokens": 500},
+            "solo/demo-other": {"requests": 3, "cost_usd": 1.2, "input_tokens": 2000},
+        }
+        reversed_models = dict(reversed(list(forward_models.items())))
+
+        def _model_rows(models: dict[str, dict[str, float | int]]) -> list[str]:
+            summary = SessionSummary(
+                session_id="non-ascii-collision",
+                request_count=6,
+                total_cost_usd=2.4,
+                model_breakdown=models,
+            )
+            rendered = render_receipt(summary, width=width)
+            _assert_strict_ascii_box(rendered, width)
+            section = rendered.split("MODEL BREAKDOWN", 1)[1].split("TOKEN & COST SUMMARY", 1)[0]
+            return [
+                line for line in section.splitlines() if line.startswith("| ") and line.endswith(" |") and "..." not in line
+            ][1:]
+
+        forward_rows = _model_rows(forward_models)
+        reversed_rows = _model_rows(reversed_models)
+        assert forward_rows == reversed_rows
+        assert len(forward_rows) == 3
+
+        inner = width - 4
+        fixed_mb = (4 + 7 + 9 + 6 + 4) if inner >= 44 else (3 + 6 + 8 + 6 + 4)
+        model_w = max(4, inner - fixed_mb)
+        labels = [row[2 : 2 + model_w].rstrip() for row in forward_rows]
+        assert labels[0] == "demo-other"
+        assert labels[1] != labels[2]
+        assert len(set(labels)) == 3
+        assert all(len(label) <= model_w for label in labels)
+        assert all(0x20 <= ord(ch) <= 0x7E for label in labels for ch in label)
+        assert "$1.2000" in forward_rows[0] and "50.0%" in forward_rows[0]
+        assert "$0.8000" in forward_rows[1] and "33.3%" in forward_rows[1]
+        assert "$0.4000" in forward_rows[2] and "16.7%" in forward_rows[2]
 
     def test_generate_demo_session_determinism_and_status_helpers(self, tmp_path: Path) -> None:
         s1 = generate_demo_session(persist=False)
