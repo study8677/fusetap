@@ -341,7 +341,7 @@ def _model_labels(models: list[str], max_len: int) -> dict[str, str]:
             for tag_len in range(tag_start, max_len + 1):
                 trial = {}
                 for m in group:
-                    digest = hashlib.sha256(cleaned[m].encode("ascii")).hexdigest()[:tag_len]
+                    digest = hashlib.sha256(m.encode("utf-8")).hexdigest()[:tag_len]
                     if max_len <= tag_len:
                         trial[m] = digest[:max_len]
                     elif max_len == tag_len + 1:
