@@ -132,6 +132,52 @@ class TestReceiptRendering:
         assert "SESSION" in table and "persisted-demo" in table
         assert render_sessions_table([]) == "No FuseTap sessions found."
 
+    def test_sessions_table_distinguishes_long_equal_prefix_ids(self) -> None:
+        alpha = SessionSummary(session_id="project-20270102-release-alpha", total_cost_usd=1.25)
+        beta = SessionSummary(session_id="project-20270102-release-beta", total_cost_usd=2.50)
+
+        forward = render_sessions_table([alpha, beta]).splitlines()
+        reversed_lines = render_sessions_table([beta, alpha]).splitlines()
+
+        assert len(forward) == 4
+        assert len({len(line) for line in forward}) == 1
+        assert all(0x20 <= ord(ch) <= 0x7E for line in forward for ch in line)
+
+        session_w = len(forward[1].split("  ", 1)[0])
+        assert session_w <= 26
+        alpha_label = forward[2][:session_w].rstrip()
+        beta_label = forward[3][:session_w].rstrip()
+        assert alpha_label != beta_label
+        assert alpha_label.endswith("alpha") and beta_label.endswith("beta")
+        assert "$1.2500" in forward[2] and "$2.5000" in forward[3]
+
+        # Row ordering follows input order and labels are stable across orders.
+        assert reversed_lines[2][:session_w].rstrip() == beta_label
+        assert reversed_lines[3][:session_w].rstrip() == alpha_label
+        assert "$2.5000" in reversed_lines[2] and "$1.2500" in reversed_lines[3]
+
+    def test_sessions_table_handles_different_prefixes_short_ids_and_empty(self) -> None:
+        exact_26 = "a" * 26
+        items = [
+            SessionSummary(session_id="alpha-20270102-release-common", total_cost_usd=0.5),
+            SessionSummary(session_id="beta-20270102-release-common", total_cost_usd=0.75),
+            SessionSummary(session_id="short-id", total_cost_usd=0.1),
+            SessionSummary(session_id=exact_26, total_cost_usd=0.2),
+        ]
+        lines = render_sessions_table(items).splitlines()
+        assert len(lines) == 6
+        assert len({len(line) for line in lines}) == 1
+        assert all(0x20 <= ord(ch) <= 0x7E for line in lines for ch in line)
+
+        session_w = len(lines[1].split("  ", 1)[0])
+        labels = [line[:session_w].rstrip() for line in lines[2:]]
+        assert labels[0] != labels[1]
+        assert labels[0].startswith("alpha-") and labels[1].startswith("beta-")
+        assert all(len(label) <= 26 for label in labels)
+        assert labels[2] == "short-id"
+        assert labels[3] == exact_26
+        assert render_sessions_table([]) == "No FuseTap sessions found."
+
 
 # --------------------------------------------------------------------------- #
 # 2. CLI subcommands & python -m fusetap entry point

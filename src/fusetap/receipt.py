@@ -70,6 +70,21 @@ def _trunc(text: str, max_len: int) -> str:
     return clean[: max_len - 2] + ".."
 
 
+def _trunc_middle(text: str, max_len: int) -> str:
+    """Truncate ``text`` in the middle with ``..`` so both prefix and suffix stay visible."""
+    clean = _ascii_clean(text)
+    if max_len <= 0:
+        return ""
+    if len(clean) <= max_len:
+        return clean
+    if max_len <= 4:
+        return _trunc(clean, max_len)
+    body = max_len - 2
+    head = (body + 1) // 2
+    tail = body - head
+    return clean[:head] + ".." + clean[-tail:]
+
+
 def _rule(width: int, ch: str = "-") -> str:
     """Horizontal border line of exact ``width``."""
     fill = (_ascii_clean(ch) or "-")[0]
@@ -607,7 +622,7 @@ def render_sessions_table(summaries: list[SessionSummary]) -> str:
     for s in summaries:
         rows.append(
             (
-                _trunc(s.session_id or "default", 26),
+                _trunc_middle(s.session_id or "default", 26),
                 _trunc(_breaker_status_text(s), 22),
                 _meter_lines(s)[0],
                 f"{s.request_count}/{s.blocked_count}",
